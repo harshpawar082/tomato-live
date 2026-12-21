@@ -1,0 +1,38 @@
+"""All settings come from environment variables, so no secret ever lives in the code."""
+
+import os
+
+
+def read_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if value.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return False
+
+
+class Settings:
+    def __init__(self):
+        self.database_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/tomato")
+        self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+        # Used to sign login tokens (JWT). Must be a long random string in production.
+        self.jwt_secret = os.getenv("JWT_SECRET", "dev-only-secret-change-me-in-production")
+        self.jwt_expiry_hours = int(os.getenv("JWT_EXPIRY_HOURS", "24"))
+
+        # Shared secret between us and the payment provider. The evaluators sign with
+        # whsec_aiopen_r2_test, so the deployment must set exactly that value.
+        self.payment_webhook_secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "")
+        # A signed webhook older than this many seconds is treated as a replay.
+        self.webhook_tolerance_seconds = int(os.getenv("WEBHOOK_TOLERANCE_SECONDS", "300"))
+
+        # The /api/eval/* test hooks only exist when this flag is on.
+        self.eval_hooks_enabled = read_bool("EVAL_HOOKS_ENABLED", False)
+
+        # Optional admin account created at startup.
+        self.admin_email = os.getenv("ADMIN_EMAIL", "")
+        self.admin_password = os.getenv("ADMIN_PASSWORD", "")
+
+
+settings = Settings()

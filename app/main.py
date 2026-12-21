@@ -1,0 +1,69 @@
+"""Tomato Live backend: entry point. Start with: uvicorn app.main:app"""
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app import db, redis_client
+from app.config import settings
+from app.errors import install_error_handlers
+from app.routers import auth, eval_hooks, orders, payments
+from app.security import hash_password
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("tomato")
+
+
+async def create_admin_if_configured():
+    if settings.admin_email == "" or settings.admin_password == "":
+        return
+    pool = db.get_pool()
+    await pool.execute(
+        """
+        INSERT INTO users (email, password_hash, role, name)
+        VALUES ($1, $2, 'admin', 'Admin')
+        ON CONFLICT (email) DO NOTHING
+        """,
+        settings.admin_email.strip().lower(),
+        hash_password(settings.admin_password),
+    )
+
+
+@asynccontextmanager
+async def lifespan(app):
+    # Runs once when the server starts...
+    await db.connect_db()
+    await redis_client.connect_redis()
+    await create_admin_if_configured()
+    if settings.jwt_secret.startswith("dev-only"):
+        logger.warning("JWT_SECRET is the development default. Set a real one before deploying.")
+    logger.info("Tomato Live started (eval hooks enabled: %s)", settings.eval_hooks_enabled)
+    yield
+    # ...and once when it stops.
+    await redis_client.close_redis()
+    await db.close_db()
+
+
+app = FastAPI(
+    title="Tomato Live API",
+    description="Order dispatch and live tracking backend.",
+    version="0.1.0",
+    docs_url="/docs",
+    lifespan=lifespan,
+)
+
+install_error_handlers(app)
+
+app.include_router(auth.router)
+app.include_router(orders.router)
+app.include_router(payments.router)
+app.include_router(eval_hooks.router)
+
+
+@app.get("/health", tags=["health"])
+async def health():
+    pool = db.get_pool()
+    await pool.fetchval("SELECT 1")
+    await redis_client.get_redis().ping()
+    return {"status": "ok"}
