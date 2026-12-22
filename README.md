@@ -56,6 +56,9 @@ All errors use one format:
 | GET | `/api/orders/:id` | owner, restaurant, rider, admin | |
 | POST | `/api/orders/:id/status` | depends on transition | body `{"status": "...", "reason": "optional"}` |
 | POST | `/api/payments/webhook` | payment provider | signed with `X-Signature` |
+| POST | `/api/riders/:id/location` | that rider, admin | body `{"lat": .., "lng": ..}`, sent every ~5 s |
+| GET | `/api/riders/:id/location` | that rider, admin | last position and `online` flag |
+| GET | `/api/riders/nearby?lat=&lng=&radius_km=` | admin | online riders, nearest first |
 | POST | `/api/eval/actors` | test hook | only when `EVAL_HOOKS_ENABLED=true` |
 
 Create order body:
@@ -69,6 +72,16 @@ Create order body:
 ```
 
 `items` can be replaced by `"total": 240`. If `delivery` is missing, the customer's saved home location is used.
+
+### Rider locations
+
+Pings never touch Postgres. Each ping is one Redis round trip (a pipeline of `GEOADD` + `ZADD` + `HSET`):
+
+- `riders:geo`: GEO set of positions; `GEOSEARCH` finds the nearest riders.
+- `riders:lastseen`: sorted set of rider id → last ping time. A rider silent for 60 s is offline.
+- `rider:<id>:pos`: last known position, kept for a day for tracking.
+
+Searches skip riders whose last ping is older than 60 s. A background job also removes them from the GEO set every 5 s, so searches stay small.
 
 ### Order state machine
 
@@ -96,7 +109,7 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 |---|---|
 | M1 Auth, roles, validation, error format | Done |
 | M2 State machine, idempotent order creation | Done |
-| M3 Rider locations (Redis GEO), offline after 60 s | Planned |
+| M3 Rider locations (Redis GEO), offline after 60 s | Done |
 | M4 Dispatch with 30 s offers, no double assignment | Planned |
 | M5 Live tracking (SSE) with ETA | Planned |
 | M6 Signed, idempotent payment webhook | Done |
@@ -110,3 +123,4 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 | Date | Tool | What it helped with | What I checked or changed myself |
 |---|---|---|---|
 | 21 Dec | Claude | Project setup, auth, orders, state machine, webhook and tests | |
+| 22 Dec | Claude | Rider location store in Redis, offline detection, tests | |

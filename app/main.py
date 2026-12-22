@@ -1,14 +1,15 @@
 """Tomato Live backend: entry point. Start with: uvicorn app.main:app"""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app import db, redis_client
+from app import db, locations, redis_client
 from app.config import settings
 from app.errors import install_error_handlers
-from app.routers import auth, eval_hooks, orders, payments
+from app.routers import auth, eval_hooks, orders, payments, riders
 from app.security import hash_password
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -38,9 +39,16 @@ async def lifespan(app):
     await create_admin_if_configured()
     if settings.jwt_secret.startswith("dev-only"):
         logger.warning("JWT_SECRET is the development default. Set a real one before deploying.")
+    # Background job: marks riders offline after 60 s of silence.
+    sweeper = asyncio.create_task(locations.run_offline_sweeper())
     logger.info("Tomato Live started (eval hooks enabled: %s)", settings.eval_hooks_enabled)
     yield
     # ...and once when it stops.
+    sweeper.cancel()
+    try:
+        await sweeper
+    except asyncio.CancelledError:
+        pass
     await redis_client.close_redis()
     await db.close_db()
 
@@ -48,7 +56,7 @@ async def lifespan(app):
 app = FastAPI(
     title="Tomato Live API",
     description="Order dispatch and live tracking backend.",
-    version="0.1.0",
+    version="0.2.0",
     docs_url="/docs",
     lifespan=lifespan,
 )
@@ -58,6 +66,7 @@ install_error_handlers(app)
 app.include_router(auth.router)
 app.include_router(orders.router)
 app.include_router(payments.router)
+app.include_router(riders.router)
 app.include_router(eval_hooks.router)
 
 

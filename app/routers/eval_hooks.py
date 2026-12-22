@@ -11,6 +11,7 @@ import uuid
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from app import locations
 from app.config import settings
 from app.db import get_pool
 from app.errors import ApiError
@@ -52,6 +53,7 @@ async def create_actors(body: ActorsRequest):
     user_rows = []
     restaurant_rows = []
     rider_rows = []
+    rider_points = []
     result = {"riders": [], "restaurants": [], "customers": []}
     batch = uuid.uuid4().hex[:8]
 
@@ -61,6 +63,7 @@ async def create_actors(body: ActorsRequest):
         email = "eval-" + batch + "-rider-" + str(i) + "@eval.local"
         user_rows.append((user_id, email, NO_PASSWORD_MARKER, "rider", "Eval rider " + str(i), lat, lng))
         rider_rows.append((user_id, body.rider_capacity))
+        rider_points.append((user_id, lat, lng))
         result["riders"].append({
             "id": str(user_id),
             "token": create_token(user_id, "rider"),
@@ -103,4 +106,6 @@ async def create_actors(body: ActorsRequest):
                 rider_rows,
             )
 
+    # Riders start online at their random position, so dispatch can use them at once.
+    await locations.save_many_locations(rider_points)
     return result
