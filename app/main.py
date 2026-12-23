@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app import db, locations, redis_client
+from app import db, dispatch, locations, redis_client
 from app.config import settings
 from app.errors import install_error_handlers
 from app.routers import auth, eval_hooks, orders, payments, riders
@@ -31,6 +31,21 @@ async def create_admin_if_configured():
     )
 
 
+def start_background_jobs():
+    return [
+        asyncio.create_task(locations.run_offline_sweeper()),   # riders silent for 60 s go offline
+        asyncio.create_task(dispatch.run_worker()),             # offers READY orders to riders
+        asyncio.create_task(dispatch.run_safety_net()),         # re-queues forgotten orders
+    ]
+
+
+async def stop_background_jobs(jobs):
+    for job in jobs:
+        job.cancel()
+    # return_exceptions=True: a cancelled job "fails" with CancelledError, which is expected here.
+    await asyncio.gather(*jobs, return_exceptions=True)
+
+
 @asynccontextmanager
 async def lifespan(app):
     # Runs once when the server starts...
@@ -39,16 +54,13 @@ async def lifespan(app):
     await create_admin_if_configured()
     if settings.jwt_secret.startswith("dev-only"):
         logger.warning("JWT_SECRET is the development default. Set a real one before deploying.")
-    # Background job: marks riders offline after 60 s of silence.
-    sweeper = asyncio.create_task(locations.run_offline_sweeper())
+    jobs = []
+    if settings.background_jobs_enabled:
+        jobs = start_background_jobs()
     logger.info("Tomato Live started (eval hooks enabled: %s)", settings.eval_hooks_enabled)
     yield
     # ...and once when it stops.
-    sweeper.cancel()
-    try:
-        await sweeper
-    except asyncio.CancelledError:
-        pass
+    await stop_background_jobs(jobs)
     await redis_client.close_redis()
     await db.close_db()
 
@@ -56,7 +68,7 @@ async def lifespan(app):
 app = FastAPI(
     title="Tomato Live API",
     description="Order dispatch and live tracking backend.",
-    version="0.2.0",
+    version="0.3.0",
     docs_url="/docs",
     lifespan=lifespan,
 )

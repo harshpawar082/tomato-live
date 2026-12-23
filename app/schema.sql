@@ -86,3 +86,25 @@ CREATE TABLE IF NOT EXISTS payment_events (
     amount      NUMERIC(12, 2),
     received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Every time an order is offered to a rider. Kept forever as dispatch history.
+CREATE TABLE IF NOT EXISTS offers (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id     UUID NOT NULL REFERENCES orders(id),
+    rider_id     UUID NOT NULL REFERENCES riders(id),
+    status       TEXT NOT NULL DEFAULT 'PENDING'
+                 CHECK (status IN ('PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED')),
+    distance_km  DOUBLE PRECISION NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    expires_at   TIMESTAMPTZ NOT NULL,
+    responded_at TIMESTAMPTZ
+);
+
+-- Last line of defence, enforced by Postgres even if our code has a bug:
+-- an order can have at most one open offer, and at most one accepted offer.
+CREATE UNIQUE INDEX IF NOT EXISTS offers_one_pending_per_order ON offers (order_id) WHERE status = 'PENDING';
+CREATE UNIQUE INDEX IF NOT EXISTS offers_one_accepted_per_order ON offers (order_id) WHERE status = 'ACCEPTED';
+CREATE INDEX IF NOT EXISTS offers_order_idx ON offers (order_id);
+CREATE INDEX IF NOT EXISTS offers_rider_pending_idx ON offers (rider_id) WHERE status = 'PENDING';
+-- Lets the safety-net query find orders waiting for a rider without scanning the table.
+CREATE INDEX IF NOT EXISTS orders_waiting_idx ON orders (ready_at) WHERE status = 'READY' AND rider_id IS NULL;

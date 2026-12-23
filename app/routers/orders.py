@@ -2,16 +2,20 @@
 
 import hashlib
 import json
+import logging
 
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field
 
+from app import dispatch_queue
 from app.db import get_pool
 from app.errors import ApiError
 from app.orders_common import fetch_order_for_user, order_to_json
 from app.security import CurrentUser, get_current_user, parse_uuid, require_roles
 from app.state_machine import TIMESTAMP_COLUMN, check_transition
+
+logger = logging.getLogger("tomato")
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
@@ -228,6 +232,13 @@ async def change_status(
                     order["rider_id"],
                 )
 
+            # A cancelled order must not stay on any rider's offer list.
+            if new_status == "CANCELLED":
+                await conn.execute(
+                    "UPDATE offers SET status = 'CANCELLED' WHERE order_id = $1 AND status = 'PENDING'",
+                    order["id"],
+                )
+
             await conn.execute(
                 """
                 INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, note)
@@ -235,5 +246,14 @@ async def change_status(
                 """,
                 order["id"], old_status, new_status, user.id, user.role, body.reason,
             )
+
+    # Only queue the order here; the background worker finds the rider. This happens after
+    # the commit, so the worker is sure to see READY. If Redis is down, the order is safely
+    # stored and the dispatch safety net will queue it later.
+    if new_status == "READY":
+        try:
+            await dispatch_queue.schedule(updated["id"])
+        except Exception:
+            logger.exception("Could not queue order %s for dispatch", updated["id"])
 
     return order_to_json(updated)

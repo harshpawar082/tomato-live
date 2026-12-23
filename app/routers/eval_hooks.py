@@ -19,8 +19,11 @@ from app.security import NO_PASSWORD_MARKER, create_token
 
 router = APIRouter(prefix="/api/eval", tags=["eval test hooks"])
 
-# Actors are scattered at random within this distance of "near".
+# Riders and customers are scattered at random within this distance of "near".
 SPREAD_KM = 3.0
+# Restaurants sit right at "near" (within 50 m). The tests only know "near", so the
+# rider they consider nearest must also be the nearest one to the restaurant.
+RESTAURANT_SPREAD_KM = 0.05
 
 
 class NearPoint(BaseModel):
@@ -72,7 +75,7 @@ async def create_actors(body: ActorsRequest):
 
     for i in range(body.restaurants):
         user_id = uuid.uuid4()
-        lat, lng = random_point_near(body.near.lat, body.near.lng, SPREAD_KM)
+        lat, lng = random_point_near(body.near.lat, body.near.lng, RESTAURANT_SPREAD_KM)
         email = "eval-" + batch + "-restaurant-" + str(i) + "@eval.local"
         name = "Eval restaurant " + str(i)
         user_rows.append((user_id, email, NO_PASSWORD_MARKER, "restaurant", name, lat, lng))

@@ -13,13 +13,15 @@ os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL", "postgresql://postgr
 os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
 os.environ["PAYMENT_WEBHOOK_SECRET"] = "whsec_aiopen_r2_test"
 os.environ["EVAL_HOOKS_ENABLED"] = "true"
+os.environ["BACKGROUND_JOBS_ENABLED"] = "false"    # started below, after the data is wiped
 os.environ["JWT_SECRET"] = "test-secret-that-is-at-least-32-bytes-long"
 
 import httpx
 import pytest
 
 from app import db, redis_client
-from app.main import app
+from app.config import settings
+from app.main import app, start_background_jobs, stop_background_jobs
 
 WEBHOOK_SECRET = "whsec_aiopen_r2_test"
 NEAR = {"lat": 12.9716, "lng": 77.5946}
@@ -30,12 +32,15 @@ async def client():
     # Run the app's startup/shutdown, wipe all data, then give each test a fresh HTTP client.
     async with app.router.lifespan_context(app):
         await db.get_pool().execute(
-            "TRUNCATE payment_events, order_events, orders, riders, restaurants, users CASCADE"
+            "TRUNCATE offers, payment_events, order_events, orders, riders, restaurants, users CASCADE"
         )
         await redis_client.get_redis().flushdb()
+        settings.offer_timeout_seconds = 30.0
+        jobs = start_background_jobs()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
             yield http_client
+        await stop_background_jobs(jobs)
 
 
 def auth(token):

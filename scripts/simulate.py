@@ -1,0 +1,227 @@
+"""Load simulator (requirement G2): moving riders + many orders, over real HTTP.
+
+    python scripts/simulate.py                                  # 200 orders, 100 riders
+    python scripts/simulate.py --orders 300 --seconds 120
+    python scripts/simulate.py --url https://your-app.example.com
+
+It plays every role: customers order, the payment provider pays, restaurants cook,
+riders ping, accept and deliver. It keeps its own notes about who carries what, so it
+can catch the server breaking a rule instead of trusting the server's word.
+The server needs EVAL_HOOKS_ENABLED=true.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import random
+import sys
+import time
+import uuid
+
+import httpx
+
+NEAR = {"lat": 12.9716, "lng": 77.5946}
+PING_EVERY_SECONDS = 5
+IGNORE_OFFER_CHANCE = 0.05        # some riders never answer, so timeouts get tested too
+
+
+class Simulation:
+    def __init__(self, args, client):
+        self.args = args
+        self.client = client
+        self.secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
+        self.ready_time = {}       # order_id -> when it became READY
+        self.first_offer = {}      # order_id -> when a rider first saw an offer
+        self.assigned_to = {}      # order_id -> rider_id
+        self.delivered = set()
+        self.carrying = {}         # rider_id -> number of orders right now
+        self.ignored = 0
+        self.rejected = 0
+        self.problems = []
+        self.finished = False
+        self.deliveries = []       # running delivery tasks
+
+    async def post(self, path, token, body=None, headers=None):
+        all_headers = {"Authorization": "Bearer " + token}
+        if headers is not None:
+            all_headers.update(headers)
+        return await self.client.post(path, json=body, headers=all_headers)
+
+    def expect_ok(self, response, what):
+        if response.status_code not in (200, 201):
+            self.problems.append(what + ": HTTP " + str(response.status_code) + " " + response.text[:200])
+            return False
+        return True
+
+    async def run_order(self, delay, customer, restaurant):
+        """Customer orders, provider pays, restaurant accepts and cooks."""
+        await asyncio.sleep(delay)
+        body = {"restaurant_id": restaurant["id"], "items": [{"name": "Thali", "quantity": 1, "price": 180}]}
+        key = {"Idempotency-Key": str(uuid.uuid4())}
+        # Send the same request twice, like a phone on a bad network.
+        first = await self.post("/api/orders", customer["token"], body, key)
+        second = await self.post("/api/orders", customer["token"], body, key)
+        if not self.expect_ok(first, "create order") or not self.expect_ok(second, "repeat order"):
+            return
+        order = first.json()
+        if second.json()["id"] != order["id"]:
+            self.problems.append("same Idempotency-Key created two orders")
+
+        event = {
+            "id": "evt_" + uuid.uuid4().hex,
+            "type": "payment.succeeded",
+            "data": {"order_id": order["id"], "amount": order["total"]},
+        }
+        raw = json.dumps(event).encode("utf-8")
+        timestamp = str(int(time.time()))
+        signature = hmac.new(self.secret.encode(), timestamp.encode() + b"." + raw, hashlib.sha256).hexdigest()
+        response = await self.client.post(
+            "/api/payments/webhook",
+            content=raw,
+            headers={"X-Signature": "t=" + timestamp + ",v1=" + signature, "Content-Type": "application/json"},
+        )
+        self.expect_ok(response, "payment webhook")
+
+        for status in ("ACCEPTED", "READY"):
+            if status == "READY":
+                self.ready_time[order["id"]] = time.time()
+            response = await self.post(
+                "/api/orders/" + order["id"] + "/status", restaurant["token"], {"status": status}
+            )
+            self.expect_ok(response, "restaurant sets " + status)
+
+    async def ping_loop(self, rider):
+        lat = NEAR["lat"] + random.uniform(-0.025, 0.025)
+        lng = NEAR["lng"] + random.uniform(-0.025, 0.025)
+        await asyncio.sleep(random.uniform(0, PING_EVERY_SECONDS))
+        while not self.finished:
+            lat = lat + random.uniform(-0.0005, 0.0005)
+            lng = lng + random.uniform(-0.0005, 0.0005)
+            response = await self.post(
+                "/api/riders/" + rider["id"] + "/location", rider["token"], {"lat": lat, "lng": lng}
+            )
+            self.expect_ok(response, "ping")
+            await asyncio.sleep(PING_EVERY_SECONDS)
+
+    async def offer_loop(self, rider):
+        base = "/api/riders/" + rider["id"] + "/offers"
+        ignored_ids = set()
+        while not self.finished:
+            response = await self.client.get(base, headers={"Authorization": "Bearer " + rider["token"]})
+            if self.expect_ok(response, "list offers"):
+                for offer in response.json()["offers"]:
+                    if offer["offer_id"] in ignored_ids:
+                        continue
+                    if offer["order_id"] not in self.first_offer:
+                        self.first_offer[offer["order_id"]] = time.time()
+                    if random.random() < IGNORE_OFFER_CHANCE:
+                        ignored_ids.add(offer["offer_id"])
+                        self.ignored += 1
+                        continue
+                    await self.accept(rider, offer, base)
+            await asyncio.sleep(1)
+
+    async def accept(self, rider, offer, base):
+        # Two identical accepts in parallel: the server must count them once.
+        url = base + "/" + offer["offer_id"] + "/accept"
+        answers = await asyncio.gather(self.post(url, rider["token"]), self.post(url, rider["token"]))
+        won = False
+        for answer in answers:
+            if answer.status_code == 200:
+                won = True
+            elif answer.status_code == 409:
+                self.rejected += 1
+            else:
+                self.expect_ok(answer, "accept")
+        if not won:
+            return
+
+        order_id = offer["order_id"]
+        if order_id in self.assigned_to:
+            self.problems.append("DOUBLE ASSIGNMENT of order " + order_id)
+            return
+        self.assigned_to[order_id] = rider["id"]
+        self.carrying[rider["id"]] = self.carrying.get(rider["id"], 0) + 1
+        if self.carrying[rider["id"]] > rider["capacity"]:
+            self.problems.append("rider " + rider["id"] + " is over capacity")
+        self.deliveries.append(asyncio.create_task(self.deliver(rider, order_id)))
+
+    async def deliver(self, rider, order_id):
+        url = "/api/orders/" + order_id + "/status"
+        await asyncio.sleep(random.uniform(1, 5))
+        response = await self.post(url, rider["token"], {"status": "PICKED_UP"})
+        self.expect_ok(response, "pick up")
+        await asyncio.sleep(random.uniform(5, 20))
+        # Lower our own count first: the server frees the slot while handling this request.
+        self.carrying[rider["id"]] -= 1
+        response = await self.post(url, rider["token"], {"status": "DELIVERED"})
+        if self.expect_ok(response, "deliver"):
+            self.delivered.add(order_id)
+
+    async def run(self):
+        args = self.args
+        response = await self.client.post("/api/eval/actors", json={
+            "riders": args.riders, "restaurants": 10, "customers": 50,
+            "near": NEAR, "rider_capacity": 2,
+        })
+        response.raise_for_status()
+        actors = response.json()
+
+        loops = []
+        for rider in actors["riders"]:
+            loops.append(asyncio.create_task(self.ping_loop(rider)))
+            loops.append(asyncio.create_task(self.offer_loop(rider)))
+        orders = []
+        for i in range(args.orders):
+            delay = args.seconds * i / args.orders
+            orders.append(self.run_order(delay, random.choice(actors["customers"]), random.choice(actors["restaurants"])))
+        started = time.time()
+        await asyncio.gather(*orders)
+        print("All orders placed after %.0f s. Waiting for deliveries..." % (time.time() - started), flush=True)
+
+        deadline = time.time() + 150
+        while len(self.delivered) < args.orders and time.time() < deadline:
+            await asyncio.sleep(1)
+        self.finished = True
+        await asyncio.gather(*loops)
+        await asyncio.gather(*self.deliveries)
+        return self.report()
+
+    def report(self):
+        waits = []
+        for order_id in self.first_offer:
+            waits.append(self.first_offer[order_id] - self.ready_time[order_id])
+        waits.sort()
+        print("Orders delivered:        %d / %d" % (len(self.delivered), self.args.orders))
+        print("Offers ignored by rider: %d (these had to time out)" % self.ignored)
+        print("Late accepts rejected:   %d" % self.rejected)
+        if len(waits) > 0:
+            print("READY -> offer seen:     median %.2f s, 95%% %.2f s, worst %.2f s"
+                  % (waits[len(waits) // 2], waits[int(len(waits) * 0.95)], waits[-1]))
+        if len(self.delivered) < self.args.orders:
+            self.problems.append("not every order was delivered")
+        print("Problems:                %d" % len(self.problems))
+        for problem in self.problems[:20]:
+            print("  - " + problem)
+        return len(self.problems) == 0
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://localhost:8000")
+    parser.add_argument("--orders", type=int, default=200)
+    parser.add_argument("--riders", type=int, default=100)
+    parser.add_argument("--seconds", type=float, default=60, help="spread the orders over this long")
+    args = parser.parse_args()
+    limits = httpx.Limits(max_connections=100)
+    async with httpx.AsyncClient(base_url=args.url, timeout=30, limits=limits) as client:
+        ok = await Simulation(args, client).run()
+    if not ok:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

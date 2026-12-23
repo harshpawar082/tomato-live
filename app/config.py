@@ -30,6 +30,12 @@ class Settings:
         # The /api/eval/* test hooks only exist when this flag is on.
         self.eval_hooks_enabled = read_bool("EVAL_HOOKS_ENABLED", False)
 
+        # Dispatch: how long a rider has to answer, and how far we look for riders.
+        self.offer_timeout_seconds = float(os.getenv("OFFER_TIMEOUT_SECONDS", "30"))
+        self.dispatch_radius_km = float(os.getenv("DISPATCH_RADIUS_KM", "10"))
+        # Background jobs run inside the API process. The tests start them by hand.
+        self.background_jobs_enabled = read_bool("BACKGROUND_JOBS_ENABLED", True)
+
         # Optional admin account created at startup.
         self.admin_email = os.getenv("ADMIN_EMAIL", "")
         self.admin_password = os.getenv("ADMIN_PASSWORD", "")
