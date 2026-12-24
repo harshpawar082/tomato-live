@@ -25,6 +25,7 @@ import httpx
 
 NEAR = {"lat": 12.9716, "lng": 77.5946}
 PING_EVERY_SECONDS = 5
+TRACK_EVERY = 5                   # one in five customers watches the order live
 IGNORE_OFFER_CHANCE = 0.05        # some riders never answer, so timeouts get tested too
 
 
@@ -43,6 +44,10 @@ class Simulation:
         self.problems = []
         self.finished = False
         self.deliveries = []       # running delivery tasks
+        self.trackers = []         # running live tracking streams
+        self.location_events = 0
+        self.streams_completed = 0
+        self.event_delays = []     # seconds between a rider's ping and the customer seeing it
 
     async def post(self, path, token, body=None, headers=None):
         all_headers = {"Authorization": "Bearer " + token}
@@ -56,7 +61,7 @@ class Simulation:
             return False
         return True
 
-    async def run_order(self, delay, customer, restaurant):
+    async def run_order(self, delay, customer, restaurant, track):
         """Customer orders, provider pays, restaurant accepts and cooks."""
         await asyncio.sleep(delay)
         body = {"restaurant_id": restaurant["id"], "items": [{"name": "Thali", "quantity": 1, "price": 180}]}
@@ -69,6 +74,8 @@ class Simulation:
         order = first.json()
         if second.json()["id"] != order["id"]:
             self.problems.append("same Idempotency-Key created two orders")
+        if track:
+            self.trackers.append(asyncio.create_task(self.track(customer, order["id"])))
 
         event = {
             "id": "evt_" + uuid.uuid4().hex,
@@ -92,6 +99,35 @@ class Simulation:
                 "/api/orders/" + order["id"] + "/status", restaurant["token"], {"status": status}
             )
             self.expect_ok(response, "restaurant sets " + status)
+
+    async def track(self, customer, order_id):
+        """Watch one order over SSE until the server closes the stream."""
+        steps = ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"]
+        last_status = "PLACED"
+        headers = {"Authorization": "Bearer " + customer["token"]}
+        async with self.client.stream("GET", "/api/orders/" + order_id + "/track", headers=headers) as response:
+            if response.status_code != 200:
+                self.problems.append("track: HTTP " + str(response.status_code))
+                return
+            event_name = ""
+            async for line in response.aiter_lines():
+                if line.startswith("event: "):
+                    event_name = line[7:]
+                if not line.startswith("data: "):
+                    continue
+                data = json.loads(line[6:])
+                if steps.index(data["status"]) < steps.index(last_status):
+                    self.problems.append("tracking went backwards for order " + order_id)
+                last_status = data["status"]
+                if data["eta_seconds"] is None or data["eta_seconds"] < 0:
+                    self.problems.append("bad ETA for order " + order_id)
+                if event_name == "location":
+                    self.location_events += 1
+                    self.event_delays.append(time.time() - data["rider_location"]["updated_at"])
+        if last_status == "DELIVERED":
+            self.streams_completed += 1
+        else:
+            self.problems.append("tracking ended at " + last_status + " for order " + order_id)
 
     async def ping_loop(self, rider):
         lat = NEAR["lat"] + random.uniform(-0.025, 0.025)
@@ -177,7 +213,8 @@ class Simulation:
         orders = []
         for i in range(args.orders):
             delay = args.seconds * i / args.orders
-            orders.append(self.run_order(delay, random.choice(actors["customers"]), random.choice(actors["restaurants"])))
+            orders.append(self.run_order(delay, random.choice(actors["customers"]),
+                                         random.choice(actors["restaurants"]), i % TRACK_EVERY == 0))
         started = time.time()
         await asyncio.gather(*orders)
         print("All orders placed after %.0f s. Waiting for deliveries..." % (time.time() - started), flush=True)
@@ -188,6 +225,12 @@ class Simulation:
         self.finished = True
         await asyncio.gather(*loops)
         await asyncio.gather(*self.deliveries)
+        # Streams close by themselves after DELIVERED; any still open is a problem.
+        if len(self.trackers) > 0:
+            still_open = (await asyncio.wait(self.trackers, timeout=5))[1]
+            for task in still_open:
+                task.cancel()
+                self.problems.append("a tracking stream did not close")
         return self.report()
 
     def report(self):
@@ -201,6 +244,11 @@ class Simulation:
         if len(waits) > 0:
             print("READY -> offer seen:     median %.2f s, 95%% %.2f s, worst %.2f s"
                   % (waits[len(waits) // 2], waits[int(len(waits) * 0.95)], waits[-1]))
+        if len(self.event_delays) > 0:
+            self.event_delays.sort()
+            print("Live tracking:           %d streams, %d location events, median delay %.0f ms"
+                  % (self.streams_completed, self.location_events,
+                     self.event_delays[len(self.event_delays) // 2] * 1000))
         if len(self.delivered) < self.args.orders:
             self.problems.append("not every order was delivered")
         print("Problems:                %d" % len(self.problems))
@@ -216,7 +264,7 @@ async def main():
     parser.add_argument("--riders", type=int, default=100)
     parser.add_argument("--seconds", type=float, default=60, help="spread the orders over this long")
     args = parser.parse_args()
-    limits = httpx.Limits(max_connections=100)
+    limits = httpx.Limits(max_connections=500)
     async with httpx.AsyncClient(base_url=args.url, timeout=30, limits=limits) as client:
         ok = await Simulation(args, client).run()
     if not ok:

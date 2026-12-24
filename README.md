@@ -31,6 +31,7 @@ See [.env.example](.env.example). Important ones:
 | `JWT_SECRET` | Signs login tokens. Use a long random value. |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC secret for payment webhooks. Set to `whsec_aiopen_r2_test` for evaluation. |
 | `EVAL_HOOKS_ENABLED` | `true` turns on `POST /api/eval/actors`. |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | AI support. Any OpenAI-compatible API, Gemini by default. Without a key, answers come from plain rules. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Admin account created at startup. |
 
 ## Test logins
@@ -56,6 +57,9 @@ All errors use one format:
 | GET | `/api/orders/:id` | owner, restaurant, rider, admin | |
 | POST | `/api/orders/:id/status` | depends on transition | body `{"status": "...", "reason": "optional"}` |
 | POST | `/api/payments/webhook` | payment provider | signed with `X-Signature` |
+| GET | `/api/orders/:id/track` | owner, restaurant, rider, admin | live SSE stream, see below |
+| POST | `/api/support/ask` | logged in | body `{"question": "where is my order?", "order_id": "optional"}` |
+| GET | `/api/ops/delays` | admin | delayed orders with a reason, and a count per reason |
 | POST | `/api/riders/:id/location` | that rider, admin | body `{"lat": .., "lng": ..}`, sent every ~5 s |
 | GET | `/api/riders/:id/location` | that rider, admin | last position and `online` flag |
 | GET | `/api/riders/:id/offers` | that rider, admin | offers that can still be accepted |
@@ -99,6 +103,29 @@ Accepting is one transaction with three conditional updates: the offer must be o
 
 A worker claims a job by pushing its due time 15 s ahead, so a crash only delays the job. Every 10 s a safety net re-queues any READY order missing from the queue.
 
+### Live tracking
+
+`GET /api/orders/:id/track` is a Server-Sent Events stream. Send the usual `Authorization` header:
+
+```bash
+curl -N -H "Authorization: Bearer <token>" http://localhost:8000/api/orders/<id>/track
+```
+
+```
+event: location
+data: {"order_id": "...", "status": "PICKED_UP", "rider_id": "...", "rider_location": {"lat": 12.97, "lng": 77.59, "updated_at": 1798100000.1, "online": true}, "eta_seconds": 312, "eta_at": "...", ...}
+```
+
+Event names: `status` (order changed), `location` (rider moved), `eta` (refresh after 3 quiet seconds). Every event has the full picture. The stream closes after DELIVERED or CANCELLED.
+
+A ping is published on Redis pub/sub, and each server forwards it to the customers connected to it. The ETA is straight-line distance x 1.3 at 20 km/h, plus the steps still to come (cooking, finding a rider, handover).
+
+### AI support
+
+The model gets tools (`get_order_status`, `get_delay_reason`, `list_my_orders`), not data. It must call one before answering, and every tool checks access as the logged-in user. If the model uses no tool, claims a status the tools did not return, or is unavailable, a sentence built from the database is sent instead. `answered_by` says which happened: `ai` or `rules`.
+
+Delay reasons come from rules, not from the model: each step has a normal duration, and the step that overran most is the reason.
+
 ### Simulator
 
 With the stack running:
@@ -107,7 +134,7 @@ With the stack running:
 docker compose exec api python scripts/simulate.py --orders 300 --seconds 120
 ```
 
-It exits with an error if an order is assigned twice, a rider goes over capacity, or an order is not delivered.
+It exits with an error if an order is assigned twice, a rider goes over capacity, an order is not delivered, or a live tracking stream goes wrong.
 
 ### Order state machine
 
@@ -137,9 +164,9 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 | M2 State machine, idempotent order creation | Done |
 | M3 Rider locations (Redis GEO), offline after 60 s | Done |
 | M4 Dispatch with 30 s offers, no double assignment | Done |
-| M5 Live tracking (SSE) with ETA | Planned |
+| M5 Live tracking (SSE) with ETA | Done |
 | M6 Signed, idempotent payment webhook | Done |
-| M7 AI support | Planned |
+| M7 AI support, delay reasons for ops | Done |
 | G1 Dispatch race tests | Done (`tests/test_dispatch.py`) |
 | G2 Simulator script | Done (`scripts/simulate.py`) |
 | Bonus: rate limiting, batching, surge | Planned |
@@ -151,3 +178,4 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 | 21 Dec | Claude | Project setup, auth, orders, state machine, webhook and tests | |
 | 22 Dec | Claude | Rider location store in Redis, offline detection, tests | |
 | 23 Dec | Claude | Dispatch queue and worker, offers, race tests, simulator | |
+| 24 Dec | Claude | Live tracking, ETA, AI support, delay reasons, tests | |

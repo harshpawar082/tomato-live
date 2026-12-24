@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from app import dispatch, locations
+from app import dispatch, events, locations
 from app.db import get_pool
 from app.errors import ApiError
 from app.orders_common import order_to_json
@@ -89,6 +89,7 @@ async def accept_offer(rider_id: str, offer_id: str, user: CurrentUser = Depends
     check_is_this_rider_or_admin(user, rider_uuid)
     offer_uuid = parse_uuid(offer_id, "Offer")
     order = await dispatch.accept_offer(rider_uuid, offer_uuid)
+    await events.publish_order_changed(order["id"])
     return {
         "offer_id": str(offer_uuid),
         "order_id": str(order["id"]),

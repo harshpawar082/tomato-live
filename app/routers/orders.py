@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field
 
-from app import dispatch_queue
+from app import dispatch_queue, events
 from app.db import get_pool
 from app.errors import ApiError
 from app.orders_common import fetch_order_for_user, order_to_json
@@ -255,5 +255,6 @@ async def change_status(
             await dispatch_queue.schedule(updated["id"])
         except Exception:
             logger.exception("Could not queue order %s for dispatch", updated["id"])
+    await events.publish_order_changed(updated["id"])
 
     return order_to_json(updated)

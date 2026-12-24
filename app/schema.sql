@@ -108,3 +108,6 @@ CREATE INDEX IF NOT EXISTS offers_order_idx ON offers (order_id);
 CREATE INDEX IF NOT EXISTS offers_rider_pending_idx ON offers (rider_id) WHERE status = 'PENDING';
 -- Lets the safety-net query find orders waiting for a rider without scanning the table.
 CREATE INDEX IF NOT EXISTS orders_waiting_idx ON orders (ready_at) WHERE status = 'READY' AND rider_id IS NULL;
+
+-- Day 4: the delivery time we promised when payment arrived. "Late" is measured against it.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS promised_at TIMESTAMPTZ;

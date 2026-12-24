@@ -6,10 +6,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app import db, dispatch, locations, redis_client
+from app import db, dispatch, events, locations, redis_client
 from app.config import settings
 from app.errors import install_error_handlers
-from app.routers import auth, eval_hooks, orders, payments, riders
+from app.routers import auth, eval_hooks, orders, payments, riders, support, tracking
 from app.security import hash_password
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -36,6 +36,7 @@ def start_background_jobs():
         asyncio.create_task(locations.run_offline_sweeper()),   # riders silent for 60 s go offline
         asyncio.create_task(dispatch.run_worker()),             # offers READY orders to riders
         asyncio.create_task(dispatch.run_safety_net()),         # re-queues forgotten orders
+        asyncio.create_task(events.hub.run()),                  # feeds the live tracking streams
     ]
 
 
@@ -68,7 +69,7 @@ async def lifespan(app):
 app = FastAPI(
     title="Tomato Live API",
     description="Order dispatch and live tracking backend.",
-    version="0.3.0",
+    version="0.4.0",
     docs_url="/docs",
     lifespan=lifespan,
 )
@@ -79,6 +80,8 @@ app.include_router(auth.router)
 app.include_router(orders.router)
 app.include_router(payments.router)
 app.include_router(riders.router)
+app.include_router(tracking.router)
+app.include_router(support.router)
 app.include_router(eval_hooks.router)
 
 

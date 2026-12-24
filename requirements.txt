@@ -5,8 +5,8 @@ redis==8.2.1
 PyJWT==2.15.0
 bcrypt==5.1.0
 pydantic==2.13.5
+httpx==0.29.0
 
 # Tests
-httpx==0.29.0
 pytest==9.1.1
 pytest-asyncio==1.5.0

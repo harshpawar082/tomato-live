@@ -14,9 +14,11 @@ Three Redis structures:
 """
 
 import asyncio
+import json
 import logging
 import time
 
+from app.events import rider_channel
 from app.redis_client import get_redis
 
 logger = logging.getLogger("tomato")
@@ -46,6 +48,9 @@ async def save_location(rider_id, lat, lng):
     pipe.zadd(LAST_SEEN_KEY, {rider_id: now})
     pipe.hset(position_key(rider_id), mapping={"lat": lat, "lng": lng, "ts": now})
     pipe.expire(position_key(rider_id), POSITION_KEEP_SECONDS)
+    # Tell anyone tracking this rider's orders. Same round trip, so tracking adds no extra cost.
+    position = {"lat": lat, "lng": lng, "updated_at": now, "online": True}
+    pipe.publish(rider_channel(rider_id), json.dumps(position))
     await pipe.execute()
     return now
 

@@ -36,6 +36,12 @@ class Settings:
         # Background jobs run inside the API process. The tests start them by hand.
         self.background_jobs_enabled = read_bool("BACKGROUND_JOBS_ENABLED", True)
 
+        # AI support: any OpenAI-compatible API. Without a key, answers come from plain rules.
+        self.llm_api_key = os.getenv("LLM_API_KEY", "").strip()
+        self.llm_base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+        self.llm_model = os.getenv("LLM_MODEL", "gemini-3.8-flash")
+        self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "15"))
+
         # Optional admin account created at startup.
         self.admin_email = os.getenv("ADMIN_EMAIL", "")
         self.admin_password = os.getenv("ADMIN_PASSWORD", "")

@@ -13,13 +13,16 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Request
 
+from app import events
 from app.config import settings
 from app.db import get_pool
 from app.errors import ApiError
+from app.eta import estimate_seconds, utc_now
 from app.security import parse_uuid
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
@@ -115,7 +118,14 @@ async def payment_webhook(request: Request):
     pool = get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+            order = await conn.fetchrow(
+                """
+                SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+                FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
+                WHERE o.id = $1 FOR UPDATE OF o
+                """,
+                order_id,
+            )
             if order is None:
                 raise ApiError(404, "NOT_FOUND", "Order not found")
 
@@ -147,9 +157,17 @@ async def payment_webhook(request: Request):
                         {"expected": float(order["total"]), "received": received},
                     )
                 if order["payment_status"] != "PAID":
+                    # The delivery promise starts when we have the money. "Late" is measured against it.
+                    promised_at = None
+                    seconds = estimate_seconds(order, None)
+                    if seconds is not None:
+                        promised_at = utc_now() + timedelta(seconds=seconds)
                     await conn.execute(
-                        "UPDATE orders SET payment_status = 'PAID', paid_at = now(), updated_at = now() WHERE id = $1",
-                        order_id,
+                        """
+                        UPDATE orders SET payment_status = 'PAID', paid_at = now(), updated_at = now(), promised_at = $2
+                        WHERE id = $1
+                        """,
+                        order_id, promised_at,
                     )
             elif event_type == "payment.failed":
                 if order["payment_status"] == "PENDING":
@@ -159,4 +177,5 @@ async def payment_webhook(request: Request):
                     )
             # Any other event type is stored but changes nothing.
 
+    await events.publish_order_changed(order_id)
     return {"received": True, "duplicate": False}

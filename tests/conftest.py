@@ -13,6 +13,7 @@ os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL", "postgresql://postgr
 os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
 os.environ["PAYMENT_WEBHOOK_SECRET"] = "whsec_aiopen_r2_test"
 os.environ["EVAL_HOOKS_ENABLED"] = "true"
+os.environ["LLM_API_KEY"] = ""             # tests never call the real AI service
 os.environ["BACKGROUND_JOBS_ENABLED"] = "false"    # started below, after the data is wiped
 os.environ["JWT_SECRET"] = "test-secret-that-is-at-least-32-bytes-long"
 
