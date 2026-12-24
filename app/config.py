@@ -39,8 +39,12 @@ class Settings:
         # AI support: any OpenAI-compatible API. Without a key, answers come from plain rules.
         self.llm_api_key = os.getenv("LLM_API_KEY", "").strip()
         self.llm_base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
-        self.llm_model = os.getenv("LLM_MODEL", "gemini-3.8-flash")
-        self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "15"))
+        self.llm_model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+        # How long the model "thinks" before answering. Our questions are simple, so low is
+        # enough and much faster. Leave empty for a provider that does not know this setting.
+        self.llm_reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()
+        # Limit for one whole support answer, all rounds together. After that we use the rules.
+        self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
 
         # Optional admin account created at startup.
         self.admin_email = os.getenv("ADMIN_EMAIL", "")

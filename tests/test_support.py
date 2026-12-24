@@ -1,5 +1,6 @@
 """AI support tests. The AI service is replaced by a scripted fake, so tests are free and repeatable."""
 
+import asyncio
 import json
 
 import pytest
@@ -159,6 +160,21 @@ async def test_ai_outage_still_gets_an_answer(client, fake_ai):
     response = await ask(client, actors["customers"][0], "where is my order?", order)
     assert response.status_code == 200
     assert response.json()["status"] == "READY"
+
+
+async def test_slow_ai_is_cut_off(client, monkeypatch):
+    actors = await make_actors(client, restaurants=1, customers=1)
+    order = await make_ready_order(client, actors)
+
+    async def slow_call(messages, tool_choice):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(settings, "llm_api_key", "fake-key")
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 0.2)
+    monkeypatch.setattr(support, "call_llm", slow_call)
+    body = (await ask(client, actors["customers"][0], "where is my order?", order)).json()
+    assert body["answered_by"] == "rules"
+    assert body["status"] == "READY"
 
 
 async def test_model_cannot_read_someone_elses_order(client, fake_ai):

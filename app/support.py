@@ -11,8 +11,10 @@ How that is guaranteed
 It talks to any OpenAI-compatible API (Gemini by default), chosen by LLM_* settings.
 """
 
+import asyncio
 import json
 import logging
+import time
 
 import httpx
 
@@ -128,17 +130,23 @@ async def run_tool(name, arguments, user, seen_facts):
 
 async def call_llm(messages, tool_choice):
     """One request to the AI service. Returns the assistant message."""
+    body = {
+        "model": settings.llm_model,
+        "messages": messages,
+        "tools": TOOLS,
+        "tool_choice": tool_choice,
+    }
+    if settings.llm_reasoning_effort != "":
+        body["reasoning_effort"] = settings.llm_reasoning_effort
+
+    started = time.time()
     async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
         response = await client.post(
             settings.llm_base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": "Bearer " + settings.llm_api_key},
-            json={
-                "model": settings.llm_model,
-                "messages": messages,
-                "tools": TOOLS,
-                "tool_choice": tool_choice,
-            },
+            json=body,
         )
+    logger.info("AI service answered HTTP %d in %.1f s", response.status_code, time.time() - started)
     if response.status_code != 200:
         raise RuntimeError("AI service answered HTTP " + str(response.status_code) + ": " + response.text[:300])
     return response.json()["choices"][0]["message"]
@@ -260,10 +268,14 @@ async def ask(question, order_id, user):
     answer = None
     if settings.llm_api_key != "":
         try:
-            answer = await ask_model(question, order_id, user, seen_facts, tools_used)
+            async with asyncio.timeout(settings.llm_timeout_seconds):
+                answer = await ask_model(question, order_id, user, seen_facts, tools_used)
             if not answer_is_grounded(answer, seen_facts):
                 logger.warning("AI answer rejected as not grounded")
                 answer = None
+        except (TimeoutError, httpx.TimeoutException):
+            logger.warning("AI service took over %.0f s; answering from facts", settings.llm_timeout_seconds)
+            answer = None
         except Exception:
             logger.exception("AI service failed; answering from facts")
             answer = None
