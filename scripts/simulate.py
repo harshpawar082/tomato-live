@@ -27,6 +27,8 @@ import httpx
 
 NEAR = {"lat": 12.9716, "lng": 77.5946}
 PING_EVERY_SECONDS = 5
+CLIENT_COUNT = 20
+MAX_TRIES = 8                     # a dropped connection is retried, like a real phone does
 TRACK_EVERY = 5                   # one in five customers watches the order live
 IGNORE_OFFER_CHANCE = 0.05        # some riders never answer, so timeouts get tested too
 
@@ -34,10 +36,18 @@ IGNORE_OFFER_CHANCE = 0.05        # some riders never answer, so timeouts get te
 class Simulation:
     def __init__(self, args):
         self.args = args
-        # Every user gets their own HTTP client, like a real phone. One shared client with
-        # hundreds of connections became so slow that it, not the server, was the limit.
-        self.ssl_context = ssl.create_default_context()
-        self.clients = {}          # token -> HTTP client
+        # A small fixed set of HTTP clients, shared by all users and kept open.
+        # One client for everybody was slow (it searches all its connections for every
+        # request), and one client per user opened thousands of connections, which a
+        # home network cannot keep up with.
+        self.clients = []
+        ssl_context = ssl.create_default_context()
+        limits = httpx.Limits(max_connections=100, keepalive_expiry=60)
+        for i in range(CLIENT_COUNT):
+            self.clients.append(httpx.AsyncClient(
+                base_url=args.url, timeout=30, verify=ssl_context, limits=limits
+            ))
+        self.client_of = {}        # token -> its client
         self.secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
         self.ready_time = {}       # order_id -> when it became READY
         self.first_offer = {}      # order_id -> when a rider first saw an offer
@@ -50,28 +60,63 @@ class Simulation:
         self.rejected = 0
         self.problems = []
         self.finished = False
+        self.network_drops = 0
         self.deliveries = []       # running delivery tasks
+        self.last_status = {}      # order_id -> last status the customer saw
         self.trackers = []         # running live tracking streams
         self.location_events = 0
         self.streams_completed = 0
         self.event_delays = []     # seconds between a rider's ping and the customer seeing it
 
     def client_for(self, token):
-        if token not in self.clients:
-            self.clients[token] = httpx.AsyncClient(
-                base_url=self.args.url, timeout=30, verify=self.ssl_context
-            )
-        return self.clients[token]
+        if token not in self.client_of:
+            self.client_of[token] = self.clients[len(self.client_of) % CLIENT_COUNT]
+        return self.client_of[token]
 
     async def close(self):
-        for client in self.clients.values():
+        for client in self.clients:
             await client.aclose()
+
+    async def send(self, method, path, token, **options):
+        """One request. Network drops and 502-504 (server restarting) are retried.
+
+        Retrying is safe because the server handles repeats: Idempotency-Key for orders,
+        event ids for payments, and "same rider, same offer" for accepts.
+        """
+        attempt = 1
+        while True:
+            try:
+                response = await self.client_for(token).request(method, path, **options)
+                if response.status_code not in (502, 503, 504) or attempt == MAX_TRIES:
+                    return response
+            except httpx.TransportError:
+                if attempt == MAX_TRIES:
+                    raise
+            self.network_drops += 1
+            await asyncio.sleep(min(attempt, 5))
+            attempt += 1
 
     async def post(self, path, token, body=None, headers=None):
         all_headers = {"Authorization": "Bearer " + token}
         if headers is not None:
             all_headers.update(headers)
-        return await self.client_for(token).post(path, json=body, headers=all_headers)
+        return await self.send("POST", path, token, json=body, headers=all_headers)
+
+    async def get(self, path, token):
+        return await self.send("GET", path, token, headers={"Authorization": "Bearer " + token})
+
+    async def set_status(self, order_id, actor, status):
+        """Returns the order, or None if the server refused."""
+        drops_before = self.network_drops
+        response = await self.post("/api/orders/" + order_id + "/status", actor["token"], {"status": status})
+        if response.status_code == 409 and self.network_drops > drops_before:
+            # The first try may have worked and only its answer got lost. Look before complaining.
+            check = await self.get("/api/orders/" + order_id, actor["token"])
+            if check.status_code == 200 and check.json()["status"] == status:
+                return check.json()
+        if not self.expect_ok(response, "set " + status):
+            return None
+        return response.json()
 
     def expect_ok(self, response, what):
         if response.status_code not in (200, 201):
@@ -103,8 +148,8 @@ class Simulation:
         raw = json.dumps(event).encode("utf-8")
         timestamp = str(int(time.time()))
         signature = hmac.new(self.secret.encode(), timestamp.encode() + b"." + raw, hashlib.sha256).hexdigest()
-        response = await self.client_for("payment provider").post(
-            "/api/payments/webhook",
+        response = await self.send(
+            "POST", "/api/payments/webhook", "payment provider",
             content=raw,
             headers={"X-Signature": "t=" + timestamp + ",v1=" + signature, "Content-Type": "application/json"},
         )
@@ -113,18 +158,32 @@ class Simulation:
         for status in ("ACCEPTED", "READY"):
             if status == "READY":
                 self.ready_time[order["id"]] = time.time()
-            response = await self.post(
-                "/api/orders/" + order["id"] + "/status", restaurant["token"], {"status": status}
-            )
-            if self.expect_ok(response, "restaurant sets " + status) and status == "READY":
-                self.server_ready[order["id"]] = datetime.fromisoformat(response.json()["timestamps"]["ready_at"])
+            updated = await self.set_status(order["id"], restaurant, status)
+            if updated is not None and status == "READY":
+                self.server_ready[order["id"]] = datetime.fromisoformat(updated["timestamps"]["ready_at"])
 
     async def track(self, customer, order_id):
-        """Watch one order over SSE until the server closes the stream."""
+        """Watch one order over SSE until DELIVERED. Reconnects if the connection drops."""
+        self.last_status[order_id] = "PLACED"
+        for attempt in range(MAX_TRIES):
+            try:
+                await self.watch_stream(customer, order_id)
+                break
+            except httpx.TransportError:
+                self.network_drops += 1
+                await asyncio.sleep(1)
+        if self.last_status[order_id] == "DELIVERED":
+            self.streams_completed += 1
+        else:
+            self.problems.append("tracking ended at " + self.last_status[order_id] + " for order " + order_id)
+
+    async def watch_stream(self, customer, order_id):
         steps = ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"]
-        last_status = "PLACED"
         headers = {"Authorization": "Bearer " + customer["token"]}
-        async with self.client_for(customer["token"]).stream("GET", "/api/orders/" + order_id + "/track", headers=headers) as response:
+        client = self.client_for(customer["token"])
+        async with client.stream("GET", "/api/orders/" + order_id + "/track", headers=headers) as response:
+            if response.status_code in (502, 503, 504):
+                raise httpx.ConnectError("server is restarting")
             if response.status_code != 200:
                 self.problems.append("track: HTTP " + str(response.status_code))
                 return
@@ -135,18 +194,16 @@ class Simulation:
                 if not line.startswith("data: "):
                     continue
                 data = json.loads(line[6:])
-                if steps.index(data["status"]) < steps.index(last_status):
+                if steps.index(data["status"]) < steps.index(self.last_status[order_id]):
                     self.problems.append("tracking went backwards for order " + order_id)
-                last_status = data["status"]
+                self.last_status[order_id] = data["status"]
                 if data["eta_seconds"] is None or data["eta_seconds"] < 0:
                     self.problems.append("bad ETA for order " + order_id)
                 if event_name == "location":
                     self.location_events += 1
                     self.event_delays.append(time.time() - data["rider_location"]["updated_at"])
-        if last_status == "DELIVERED":
-            self.streams_completed += 1
-        else:
-            self.problems.append("tracking ended at " + last_status + " for order " + order_id)
+        if self.last_status[order_id] != "DELIVERED":
+            raise httpx.ReadError("stream closed early")     # server restarted: connect again
 
     async def ping_loop(self, rider):
         lat = NEAR["lat"] + random.uniform(-0.025, 0.025)
@@ -164,8 +221,9 @@ class Simulation:
     async def offer_loop(self, rider):
         base = "/api/riders/" + rider["id"] + "/offers"
         ignored_ids = set()
+        await asyncio.sleep(random.uniform(0, PING_EVERY_SECONDS))     # do not all connect at once
         while not self.finished:
-            response = await self.client_for(rider["token"]).get(base, headers={"Authorization": "Bearer " + rider["token"]})
+            response = await self.get(base, rider["token"])
             if self.expect_ok(response, "list offers"):
                 for offer in response.json()["offers"]:
                     if offer["offer_id"] in ignored_ids:
@@ -208,20 +266,17 @@ class Simulation:
         self.deliveries.append(asyncio.create_task(self.deliver(rider, order_id)))
 
     async def deliver(self, rider, order_id):
-        url = "/api/orders/" + order_id + "/status"
         await asyncio.sleep(random.uniform(1, 5))
-        response = await self.post(url, rider["token"], {"status": "PICKED_UP"})
-        self.expect_ok(response, "pick up")
+        await self.set_status(order_id, rider, "PICKED_UP")
         await asyncio.sleep(random.uniform(5, 20))
         # Lower our own count first: the server frees the slot while handling this request.
         self.carrying[rider["id"]] -= 1
-        response = await self.post(url, rider["token"], {"status": "DELIVERED"})
-        if self.expect_ok(response, "deliver"):
+        if await self.set_status(order_id, rider, "DELIVERED") is not None:
             self.delivered.add(order_id)
 
     async def run(self):
         args = self.args
-        response = await self.client_for("setup").post("/api/eval/actors", json={
+        response = await self.send("POST", "/api/eval/actors", "setup", json={
             "riders": args.riders, "restaurants": 10, "customers": 50,
             "near": NEAR, "rider_capacity": 2,
         })
@@ -273,6 +328,7 @@ class Simulation:
         print("Orders delivered:        %d / %d" % (len(self.delivered), self.args.orders))
         print("Offers ignored by rider: %d (these had to time out)" % self.ignored)
         print("Late accepts rejected:   %d" % self.rejected)
+        print("Network drops retried:   %d" % self.network_drops)
         self.print_waits("READY -> offer created:", dispatch_waits)
         self.print_waits("READY -> offer seen:", seen_waits)
         if len(self.event_delays) > 0:
