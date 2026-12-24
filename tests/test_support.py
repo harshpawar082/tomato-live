@@ -103,7 +103,7 @@ async def test_late_kitchen_is_explained_and_listed_for_ops(client):
 async def test_no_rider_and_ignored_offers_get_different_reasons(client):
     actors = await make_actors(client, restaurants=1, customers=1)
     order = await make_ready_order(client, actors)
-    await shift_time(order, "ready_at", 10)
+    await shift_time(order, "ready_at", 5)
     body = (await ask(client, actors["customers"][0], "why is it late?", order)).json()
     assert body["delay_reason"] == "NO_RIDER_AVAILABLE"
 

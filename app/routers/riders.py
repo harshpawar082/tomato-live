@@ -78,6 +78,7 @@ async def list_offers(rider_id: str, user: CurrentUser = Depends(get_current_use
             "offer_id": str(row["id"]),
             "order_id": str(row["order_id"]),
             "distance_km": round(row["distance_km"], 3),
+            "offered_at": row["created_at"].isoformat(),
             "expires_at": row["expires_at"].isoformat(),
         })
     return {"offers": offers}

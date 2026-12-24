@@ -33,6 +33,9 @@ class Settings:
         # Dispatch: how long a rider has to answer, and how far we look for riders.
         self.offer_timeout_seconds = float(os.getenv("OFFER_TIMEOUT_SECONDS", "30"))
         self.dispatch_radius_km = float(os.getenv("DISPATCH_RADIUS_KM", "10"))
+        # Stop offering an order that found no rider for this long. It stays READY and is
+        # listed under /api/ops/delays, so a person can decide. Old orders never block riders.
+        self.dispatch_give_up_minutes = float(os.getenv("DISPATCH_GIVE_UP_MINUTES", "10"))
         # Background jobs run inside the API process. The tests start them by hand.
         self.background_jobs_enabled = read_bool("BACKGROUND_JOBS_ENABLED", True)
 

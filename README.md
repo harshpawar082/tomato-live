@@ -95,9 +95,9 @@ Searches skip riders whose last ping is older than 60 s. A background job also r
 Marking an order READY only puts its id on a Redis queue. A background worker does the rest:
 
 1. Lock the order row. Stop if it no longer needs a rider.
-2. Find the nearest online rider within 10 km who has a free slot (orders carried + open offers < capacity).
+2. Find the nearest online rider within 10 km who has a free slot (orders carried + open offers < capacity). Riders heard from in the last 12 s come before quieter ones, whose phone may be gone.
 3. Create an offer valid for 30 s and schedule the order to be checked again when it expires.
-4. No answer or a decline: the next rider gets the offer. Nobody free: try again in 2 s.
+4. No answer or a decline: the next rider gets the offer. Nobody free: try again in 2 s. After 10 minutes without a rider the order leaves the queue and shows up in `/api/ops/delays`.
 
 Accepting is one transaction with three conditional updates: the offer must be open and in time, the rider must have a free slot, and the order must have no rider. If any of them changes 0 rows, everything rolls back. Unique indexes also allow only one open and one accepted offer per order.
 

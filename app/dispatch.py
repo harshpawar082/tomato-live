@@ -41,8 +41,11 @@ SAFETY_NET_EVERY_SECONDS = 10
 async def find_best_rider(conn, order):
     """Nearest free rider as (rider_id, distance_km), or None.
 
-    Riders who were offered this order fewer times come first, so a rider who let
-    the offer time out goes to the back of the line and the next one gets a chance.
+    Free riders are ranked by, in this order:
+      1. how often they were already offered this order, so after a timeout the next
+         rider gets a chance;
+      2. riders heard from in the last 12 s before quiet ones, whose phone may be gone;
+      3. distance.
     """
     # Usually one of the 50 nearest riders is free. If not, look at many more.
     for limit in (50, 500):
@@ -54,9 +57,11 @@ async def find_best_rider(conn, order):
 
         rider_ids = []
         distance_of = {}
+        is_quiet = {}
         for item in nearby:
             rider_ids.append(item[0])
             distance_of[item[0]] = item[1]
+            is_quiet[item[0]] = item[2]
 
         # Free = orders being carried + offers still open < capacity.
         rows = await conn.fetch(
@@ -80,15 +85,15 @@ async def find_best_rider(conn, order):
         best_rank = None
         for row in rows:
             distance = distance_of[str(row["id"])]
-            rank = (row["times_offered"], distance)      # compared left to right
+            rank = (row["times_offered"], is_quiet[str(row["id"])], distance)    # compared left to right
             if best_rank is None or rank < best_rank:
                 best_rank = rank
                 best = (row["id"], distance)
-        if best is not None:
+        looked_at_everyone = len(nearby) < limit
+        if looked_at_everyone or limit == 500:
             return best
-        if len(nearby) < limit:
-            return None              # we already looked at everyone in the radius
-    return None
+        if best is not None and best_rank[0] == 0 and not best_rank[1]:
+            return best              # a new, active rider: no need to search further
 
 
 async def lock_rider_if_free(conn, rider_id):
@@ -114,12 +119,13 @@ async def process_order(order_id):
         async with conn.transaction():
             order = await conn.fetchrow(
                 """
-                SELECT o.id, o.status, o.rider_id, r.lat, r.lng
+                SELECT o.id, o.status, o.rider_id, r.lat, r.lng,
+                       o.ready_at < clock_timestamp() - make_interval(secs => $2) AS too_old
                 FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
                 WHERE o.id = $1
                 FOR UPDATE OF o
                 """,
-                order_id,
+                order_id, settings.dispatch_give_up_minutes * 60,
             )
             if order is None or order["status"] != "READY" or order["rider_id"] is not None:
                 await dispatch_queue.remove(order_id)       # nothing left to dispatch
@@ -141,6 +147,11 @@ async def process_order(order_id):
                     "UPDATE offers SET status = 'EXPIRED' WHERE order_id = $1 AND status = 'PENDING'",
                     order["id"],
                 )
+
+            if order["too_old"]:
+                logger.warning("No rider found for order %s in time; giving up", order_id)
+                await dispatch_queue.remove(order_id)
+                return
 
             best = await find_best_rider(conn, order)
             if best is None:
@@ -198,7 +209,13 @@ async def requeue_forgotten_orders():
     Covers a crash between "order saved as READY" and "order queued", or Redis losing its data.
     """
     rows = await get_pool().fetch(
-        "SELECT id FROM orders WHERE status = 'READY' AND rider_id IS NULL ORDER BY ready_at LIMIT 1000"
+        """
+        SELECT id FROM orders
+        WHERE status = 'READY' AND rider_id IS NULL
+          AND ready_at > clock_timestamp() - make_interval(secs => $1)
+        ORDER BY ready_at LIMIT 1000
+        """,
+        settings.dispatch_give_up_minutes * 60,
     )
     for row in rows:
         await dispatch_queue.schedule_if_missing(row["id"])
@@ -295,7 +312,7 @@ async def decline_offer(rider_id, offer_id):
 async def list_open_offers(rider_id):
     return await get_pool().fetch(
         """
-        SELECT id, order_id, distance_km, expires_at FROM offers
+        SELECT id, order_id, distance_km, created_at, expires_at FROM offers
         WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > clock_timestamp()
         ORDER BY created_at
         """,

@@ -17,9 +17,11 @@ import hmac
 import json
 import os
 import random
+import ssl
 import sys
 import time
 import uuid
+from datetime import datetime
 
 import httpx
 
@@ -30,12 +32,17 @@ IGNORE_OFFER_CHANCE = 0.05        # some riders never answer, so timeouts get te
 
 
 class Simulation:
-    def __init__(self, args, client):
+    def __init__(self, args):
         self.args = args
-        self.client = client
+        # Every user gets their own HTTP client, like a real phone. One shared client with
+        # hundreds of connections became so slow that it, not the server, was the limit.
+        self.ssl_context = ssl.create_default_context()
+        self.clients = {}          # token -> HTTP client
         self.secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
         self.ready_time = {}       # order_id -> when it became READY
         self.first_offer = {}      # order_id -> when a rider first saw an offer
+        self.server_ready = {}     # order_id -> READY time by the server's clock
+        self.server_offer = {}     # order_id -> first offer time by the server's clock
         self.assigned_to = {}      # order_id -> rider_id
         self.delivered = set()
         self.carrying = {}         # rider_id -> number of orders right now
@@ -49,11 +56,22 @@ class Simulation:
         self.streams_completed = 0
         self.event_delays = []     # seconds between a rider's ping and the customer seeing it
 
+    def client_for(self, token):
+        if token not in self.clients:
+            self.clients[token] = httpx.AsyncClient(
+                base_url=self.args.url, timeout=30, verify=self.ssl_context
+            )
+        return self.clients[token]
+
+    async def close(self):
+        for client in self.clients.values():
+            await client.aclose()
+
     async def post(self, path, token, body=None, headers=None):
         all_headers = {"Authorization": "Bearer " + token}
         if headers is not None:
             all_headers.update(headers)
-        return await self.client.post(path, json=body, headers=all_headers)
+        return await self.client_for(token).post(path, json=body, headers=all_headers)
 
     def expect_ok(self, response, what):
         if response.status_code not in (200, 201):
@@ -85,7 +103,7 @@ class Simulation:
         raw = json.dumps(event).encode("utf-8")
         timestamp = str(int(time.time()))
         signature = hmac.new(self.secret.encode(), timestamp.encode() + b"." + raw, hashlib.sha256).hexdigest()
-        response = await self.client.post(
+        response = await self.client_for("payment provider").post(
             "/api/payments/webhook",
             content=raw,
             headers={"X-Signature": "t=" + timestamp + ",v1=" + signature, "Content-Type": "application/json"},
@@ -98,14 +116,15 @@ class Simulation:
             response = await self.post(
                 "/api/orders/" + order["id"] + "/status", restaurant["token"], {"status": status}
             )
-            self.expect_ok(response, "restaurant sets " + status)
+            if self.expect_ok(response, "restaurant sets " + status) and status == "READY":
+                self.server_ready[order["id"]] = datetime.fromisoformat(response.json()["timestamps"]["ready_at"])
 
     async def track(self, customer, order_id):
         """Watch one order over SSE until the server closes the stream."""
         steps = ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"]
         last_status = "PLACED"
         headers = {"Authorization": "Bearer " + customer["token"]}
-        async with self.client.stream("GET", "/api/orders/" + order_id + "/track", headers=headers) as response:
+        async with self.client_for(customer["token"]).stream("GET", "/api/orders/" + order_id + "/track", headers=headers) as response:
             if response.status_code != 200:
                 self.problems.append("track: HTTP " + str(response.status_code))
                 return
@@ -146,13 +165,16 @@ class Simulation:
         base = "/api/riders/" + rider["id"] + "/offers"
         ignored_ids = set()
         while not self.finished:
-            response = await self.client.get(base, headers={"Authorization": "Bearer " + rider["token"]})
+            response = await self.client_for(rider["token"]).get(base, headers={"Authorization": "Bearer " + rider["token"]})
             if self.expect_ok(response, "list offers"):
                 for offer in response.json()["offers"]:
                     if offer["offer_id"] in ignored_ids:
                         continue
+                    if offer["order_id"] not in self.ready_time:
+                        continue           # left over from an earlier run, not ours
                     if offer["order_id"] not in self.first_offer:
                         self.first_offer[offer["order_id"]] = time.time()
+                        self.server_offer[offer["order_id"]] = datetime.fromisoformat(offer["offered_at"])
                     if random.random() < IGNORE_OFFER_CHANCE:
                         ignored_ids.add(offer["offer_id"])
                         self.ignored += 1
@@ -199,7 +221,7 @@ class Simulation:
 
     async def run(self):
         args = self.args
-        response = await self.client.post("/api/eval/actors", json={
+        response = await self.client_for("setup").post("/api/eval/actors", json={
             "riders": args.riders, "restaurants": 10, "customers": 50,
             "near": NEAR, "rider_capacity": 2,
         })
@@ -233,17 +255,26 @@ class Simulation:
                 self.problems.append("a tracking stream did not close")
         return self.report()
 
-    def report(self):
-        waits = []
-        for order_id in self.first_offer:
-            waits.append(self.first_offer[order_id] - self.ready_time[order_id])
+    def print_waits(self, label, waits):
+        if len(waits) == 0:
+            return
         waits.sort()
+        print("%-24s median %.2f s, 95%% %.2f s, worst %.2f s"
+              % (label, waits[len(waits) // 2], waits[int(len(waits) * 0.95)], waits[-1]))
+
+    def report(self):
+        dispatch_waits = []        # the server's own speed, without the network
+        seen_waits = []            # what the rider notices: + network + polling once a second
+        for order_id in self.first_offer:
+            seen_waits.append(self.first_offer[order_id] - self.ready_time[order_id])
+            if order_id in self.server_ready:
+                wait = self.server_offer[order_id] - self.server_ready[order_id]
+                dispatch_waits.append(wait.total_seconds())
         print("Orders delivered:        %d / %d" % (len(self.delivered), self.args.orders))
         print("Offers ignored by rider: %d (these had to time out)" % self.ignored)
         print("Late accepts rejected:   %d" % self.rejected)
-        if len(waits) > 0:
-            print("READY -> offer seen:     median %.2f s, 95%% %.2f s, worst %.2f s"
-                  % (waits[len(waits) // 2], waits[int(len(waits) * 0.95)], waits[-1]))
+        self.print_waits("READY -> offer created:", dispatch_waits)
+        self.print_waits("READY -> offer seen:", seen_waits)
         if len(self.event_delays) > 0:
             self.event_delays.sort()
             print("Live tracking:           %d streams, %d location events, median delay %.0f ms"
@@ -264,9 +295,11 @@ async def main():
     parser.add_argument("--riders", type=int, default=100)
     parser.add_argument("--seconds", type=float, default=60, help="spread the orders over this long")
     args = parser.parse_args()
-    limits = httpx.Limits(max_connections=500)
-    async with httpx.AsyncClient(base_url=args.url, timeout=30, limits=limits) as client:
-        ok = await Simulation(args, client).run()
+    simulation = Simulation(args)
+    try:
+        ok = await simulation.run()
+    finally:
+        await simulation.close()
     if not ok:
         sys.exit(1)
 

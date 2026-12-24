@@ -3,9 +3,10 @@
 import asyncio
 import time
 
-from app import dispatch, dispatch_queue
+from app import dispatch, dispatch_queue, locations
 from app.config import settings
 from app.db import get_pool
+from app.redis_client import get_redis
 from tests.conftest import auth, make_actors
 from tests.helpers import accept, get_offers, make_ready_order, ping, set_status, wait_for_offer
 
@@ -185,3 +186,38 @@ async def test_safety_net_requeues_lost_order(client):
     await dispatch_queue.remove(order["id"])       # pretend Redis lost it
     await dispatch.requeue_forgotten_orders()
     assert await dispatch_queue.get_redis().zscore(dispatch_queue.QUEUE_KEY, order["id"]) is not None
+
+
+async def test_old_unassigned_order_stops_taking_up_riders(client):
+    actors = await make_actors(client, restaurants=1, customers=1)
+    old_order = await make_ready_order(client, actors)
+    await get_pool().execute("UPDATE orders SET ready_at = ready_at - interval '11 minutes'")
+    rider = (await make_actors(client, riders=1, capacity=1))["riders"][0]
+    await asyncio.sleep(2.5)                       # longer than the worker's retry delay
+    await dispatch.requeue_forgotten_orders()
+    assert await get_offers(client, rider) == []
+
+    new_order = await make_ready_order(client, actors)
+    offer = await wait_for_offer(client, rider)
+    assert offer["order_id"] == new_order["id"]
+    assert offer["order_id"] != old_order["id"]
+
+
+async def test_active_rider_is_preferred_over_a_closer_quiet_one(client):
+    actors = await make_actors(client, riders=2, restaurants=1, customers=1, capacity=1)
+    quiet = actors["riders"][0]
+    active = actors["riders"][1]
+    await ping(client, quiet, 0.001)
+    await ping(client, active, 0.03)
+    # The closer rider has been silent for 30 seconds: still online, but probably gone.
+    await get_redis().zadd(locations.LAST_SEEN_KEY, {quiet["id"]: time.time() - 30})
+
+    first_order = await make_ready_order(client, actors)
+    offer = await wait_for_offer(client, active)
+    assert offer["order_id"] == first_order["id"]
+    await accept(client, active, offer)
+
+    # When nobody else is free, the quiet rider still gets the next order.
+    second_order = await make_ready_order(client, actors)
+    offer = await wait_for_offer(client, quiet)
+    assert offer["order_id"] == second_order["id"]

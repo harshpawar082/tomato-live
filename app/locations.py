@@ -26,6 +26,9 @@ logger = logging.getLogger("tomato")
 GEO_KEY = "riders:geo"
 LAST_SEEN_KEY = "riders:lastseen"
 OFFLINE_AFTER_SECONDS = 60
+# Pings come every 5 s. After two missed pings the phone is probably gone, so dispatch
+# prefers other riders, although this one officially stays online until 60 s.
+QUIET_AFTER_SECONDS = 12
 POSITION_KEEP_SECONDS = 24 * 60 * 60
 SWEEP_EVERY_SECONDS = 5
 
@@ -56,10 +59,14 @@ async def save_location(rider_id, lat, lng):
 
 
 async def save_many_locations(points):
-    """points: list of (rider_id, lat, lng). Used when the eval hook creates riders."""
+    """points: list of (rider_id, lat, lng). Used when the eval hook creates riders.
+
+    These riders have not sent a real ping yet, so they start as "quiet": usable, but
+    a rider who really pings is preferred.
+    """
     if len(points) == 0:
         return
-    now = now_seconds()
+    now = now_seconds() - QUIET_AFTER_SECONDS
     redis = get_redis()
     pipe = redis.pipeline(transaction=False)
     for point in points:
@@ -85,7 +92,10 @@ async def get_location(rider_id):
 
 
 async def find_nearby_online_riders(lat, lng, radius_km, limit=20):
-    """Online riders within radius_km of (lat, lng), nearest first: [(rider_id, distance_km), ...]."""
+    """Online riders within radius_km of (lat, lng), nearest first.
+
+    Returns a list of (rider_id, distance_km, is_quiet).
+    """
     redis = get_redis()
     # GEOSEARCH uses a geohash index, so it only looks at riders in nearby cells
     # instead of computing the distance to every rider in the city.
@@ -109,13 +119,15 @@ async def find_nearby_online_riders(lat, lng, radius_km, limit=20):
     # One command fetches every candidate's last-seen time.
     last_seen_times = await redis.zmscore(LAST_SEEN_KEY, rider_ids)
 
-    cutoff = now_seconds() - OFFLINE_AFTER_SECONDS
+    now = now_seconds()
+    cutoff = now - OFFLINE_AFTER_SECONDS
     result = []
     for i in range(len(candidates)):
         seen = last_seen_times[i]
         if seen is None or seen < cutoff:
             continue                      # offline: skip
-        result.append((candidates[i][0], float(candidates[i][1])))
+        is_quiet = now - seen >= QUIET_AFTER_SECONDS
+        result.append((candidates[i][0], float(candidates[i][1]), is_quiet))
         if len(result) >= limit:
             break
     return result
