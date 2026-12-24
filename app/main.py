@@ -17,6 +17,7 @@ logger = logging.getLogger("tomato")
 
 
 async def create_admin_if_configured():
+    """Create the admin, or update its password if ADMIN_PASSWORD was changed."""
     if settings.admin_email == "" or settings.admin_password == "":
         return
     pool = db.get_pool()
@@ -24,7 +25,8 @@ async def create_admin_if_configured():
         """
         INSERT INTO users (email, password_hash, role, name)
         VALUES ($1, $2, 'admin', 'Admin')
-        ON CONFLICT (email) DO NOTHING
+        ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash
+        WHERE users.role = 'admin'
         """,
         settings.admin_email.strip().lower(),
         hash_password(settings.admin_password),
@@ -53,8 +55,8 @@ async def lifespan(app):
     await db.connect_db()
     await redis_client.connect_redis()
     await create_admin_if_configured()
-    if settings.jwt_secret.startswith("dev-only"):
-        logger.warning("JWT_SECRET is the development default. Set a real one before deploying.")
+    if settings.jwt_secret.startswith("dev-only") or len(settings.jwt_secret) < 32:
+        logger.warning("JWT_SECRET is weak. Before deploying, set one made with: openssl rand -hex 32")
     jobs = []
     if settings.background_jobs_enabled:
         jobs = start_background_jobs()

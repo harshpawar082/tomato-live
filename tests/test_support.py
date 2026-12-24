@@ -41,8 +41,8 @@ def fake_ai(monkeypatch):
     def install(*replies):
         waiting = list(replies)
 
-        async def fake_call(messages, tool_choice):
-            seen.append((list(messages), tool_choice))
+        async def fake_call(messages, tool_choice, model):
+            seen.append((list(messages), tool_choice, model))
             reply = waiting.pop(0)
             if isinstance(reply, Exception):
                 raise reply
@@ -162,11 +162,36 @@ async def test_ai_outage_still_gets_an_answer(client, fake_ai):
     assert response.json()["status"] == "READY"
 
 
+async def test_busy_model_falls_back_to_the_second_one(client, fake_ai):
+    actors = await make_actors(client, restaurants=1, customers=1)
+    order = await make_ready_order(client, actors)
+    seen = fake_ai(
+        tool_call("get_order_status", {"order_id": order["id"]}),
+        support.AiBusy("HTTP 503"),                       # overloaded in the middle of the answer
+        tool_call("get_delay_reason", {"order_id": order["id"]}),
+        {"role": "assistant", "content": "Your food is ready and we are looking for a rider."},
+    )
+    body = (await ask(client, actors["customers"][0], "where is my order?", order)).json()
+    assert body["answered_by"] == "ai"
+    assert body["tools_used"] == ["get_delay_reason"]     # only the attempt that worked
+    assert seen[1][2] == settings.llm_model
+    assert seen[2][2] == settings.llm_fallback_model
+
+
+async def test_all_models_busy_uses_the_rules(client, fake_ai):
+    actors = await make_actors(client, restaurants=1, customers=1)
+    order = await make_ready_order(client, actors)
+    fake_ai(support.AiBusy("HTTP 503"), support.AiBusy("HTTP 503"), support.AiBusy("HTTP 503"))
+    body = (await ask(client, actors["customers"][0], "where is my order?", order)).json()
+    assert body["answered_by"] == "rules"
+    assert body["status"] == "READY"
+
+
 async def test_slow_ai_is_cut_off(client, monkeypatch):
     actors = await make_actors(client, restaurants=1, customers=1)
     order = await make_ready_order(client, actors)
 
-    async def slow_call(messages, tool_choice):
+    async def slow_call(messages, tool_choice, model):
         await asyncio.sleep(10)
 
     monkeypatch.setattr(settings, "llm_api_key", "fake-key")

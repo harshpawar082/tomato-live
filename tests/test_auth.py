@@ -1,3 +1,5 @@
+from app.config import settings
+from app.main import create_admin_if_configured
 from tests.conftest import auth
 
 
@@ -59,3 +61,17 @@ async def test_error_format_on_unknown_route(client):
     body = response.json()
     assert body["error"]["code"] == "NOT_FOUND"
     assert "message" in body["error"]
+
+
+async def test_changing_admin_password_setting_takes_effect(client, monkeypatch):
+    monkeypatch.setattr(settings, "admin_email", "boss@example.com")
+    monkeypatch.setattr(settings, "admin_password", "first-password")
+    await create_admin_if_configured()
+    monkeypatch.setattr(settings, "admin_password", "second-password")
+    await create_admin_if_configured()
+
+    old = await client.post("/api/auth/login", json={"email": "boss@example.com", "password": "first-password"})
+    new = await client.post("/api/auth/login", json={"email": "boss@example.com", "password": "second-password"})
+    assert old.status_code == 401
+    assert new.status_code == 200
+    assert new.json()["user"]["role"] == "admin"

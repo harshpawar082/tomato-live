@@ -128,10 +128,14 @@ async def run_tool(name, arguments, user, seen_facts):
 
 # ---------- The model ----------
 
-async def call_llm(messages, tool_choice):
+class AiBusy(Exception):
+    """The AI service is overloaded or over its limit. Worth trying another model."""
+
+
+async def call_llm(messages, tool_choice, model):
     """One request to the AI service. Returns the assistant message."""
     body = {
-        "model": settings.llm_model,
+        "model": model,
         "messages": messages,
         "tools": TOOLS,
         "tool_choice": tool_choice,
@@ -146,13 +150,15 @@ async def call_llm(messages, tool_choice):
             headers={"Authorization": "Bearer " + settings.llm_api_key},
             json=body,
         )
-    logger.info("AI service answered HTTP %d in %.1f s", response.status_code, time.time() - started)
+    logger.info("AI model %s answered HTTP %d in %.1f s", model, response.status_code, time.time() - started)
+    if response.status_code == 429 or response.status_code >= 500:
+        raise AiBusy("HTTP " + str(response.status_code))
     if response.status_code != 200:
         raise RuntimeError("AI service answered HTTP " + str(response.status_code) + ": " + response.text[:300])
     return response.json()["choices"][0]["message"]
 
 
-async def ask_model(question, order_id, user, seen_facts, tools_used):
+async def ask_model(model, question, order_id, user, seen_facts, tools_used):
     user_message = question
     if order_id is not None:
         user_message = "(Order id: " + str(order_id) + ")\n" + question
@@ -163,7 +169,7 @@ async def ask_model(question, order_id, user, seen_facts, tools_used):
     # In the first round the model MUST call a tool; afterwards it may answer.
     tool_choice = "required"
     for i in range(MAX_ROUNDS):
-        message = await call_llm(messages, tool_choice)
+        message = await call_llm(messages, tool_choice, model)
         tool_choice = "auto"
         tool_calls = message.get("tool_calls")
         if not tool_calls:
@@ -182,6 +188,25 @@ async def ask_model(question, order_id, user, seen_facts, tools_used):
             result = await run_tool(name, arguments, user, seen_facts)
             tools_used.append(name)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
+    return None
+
+
+async def ask_available_model(question, order_id, user, seen_facts, tools_used):
+    """Try the main model, then the fallback, then the main one again."""
+    models = [settings.llm_model]
+    if settings.llm_fallback_model != "":
+        models.append(settings.llm_fallback_model)
+    models.append(settings.llm_model)
+
+    for model in models:
+        # Every attempt is a new conversation, so forget what a failed attempt collected.
+        seen_facts.clear()
+        tools_used.clear()
+        try:
+            return await ask_model(model, question, order_id, user, seen_facts, tools_used)
+        except AiBusy as error:
+            logger.warning("AI model %s is busy (%s)", model, error)
+            await asyncio.sleep(0.5)
     return None
 
 
@@ -269,8 +294,10 @@ async def ask(question, order_id, user):
     if settings.llm_api_key != "":
         try:
             async with asyncio.timeout(settings.llm_timeout_seconds):
-                answer = await ask_model(question, order_id, user, seen_facts, tools_used)
-            if not answer_is_grounded(answer, seen_facts):
+                answer = await ask_available_model(question, order_id, user, seen_facts, tools_used)
+            if answer is None:
+                logger.warning("No AI answer; answering from facts")
+            elif not answer_is_grounded(answer, seen_facts):
                 logger.warning("AI answer rejected as not grounded")
                 answer = None
         except (TimeoutError, httpx.TimeoutException):

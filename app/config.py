@@ -40,6 +40,8 @@ class Settings:
         self.llm_api_key = os.getenv("LLM_API_KEY", "").strip()
         self.llm_base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
         self.llm_model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+        # Tried when the first model is overloaded. Leave empty to have no second model.
+        self.llm_fallback_model = os.getenv("LLM_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip()
         # How long the model "thinks" before answering. Our questions are simple, so low is
         # enough and much faster. Leave empty for a provider that does not know this setting.
         self.llm_reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "low").strip()

@@ -23,19 +23,19 @@ FAKE_FACTS = {
 }
 
 
-async def one_question():
+async def one_question(model):
     """The same two rounds as a real question: the model calls a tool, then writes the answer."""
     messages = [
         {"role": "system", "content": support.SYSTEM_PROMPT},
         {"role": "user", "content": "(Order id: " + FAKE_FACTS["order_id"] + ")\nwhere is my order?"},
     ]
-    first = await support.call_llm(messages, "required")
+    first = await support.call_llm(messages, "required", model)
     if not first.get("tool_calls"):
         return "PROBLEM: no tool call"
     messages.append(first)
     for call in first["tool_calls"]:
         messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(FAKE_FACTS)})
-    second = await support.call_llm(messages, "auto")
+    second = await support.call_llm(messages, "auto", model)
     return "OK: " + str(second.get("content")).strip()
 
 
@@ -47,13 +47,12 @@ async def main():
     if len(models) == 0:
         models = [settings.llm_model]
     for model in models:
-        settings.llm_model = model
         print(model, flush=True)
         for i in range(TRIES):
             started = time.time()
             try:
                 async with asyncio.timeout(settings.llm_timeout_seconds):
-                    result = await one_question()
+                    result = await one_question(model)
             except TimeoutError:
                 result = "PROBLEM: too slow"
             except Exception as error:
