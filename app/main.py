@@ -3,8 +3,11 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import db, dispatch, events, locations, redis_client
 from app.config import settings
@@ -85,6 +88,17 @@ app.include_router(riders.router)
 app.include_router(tracking.router)
 app.include_router(support.router)
 app.include_router(eval_hooks.router)
+
+
+STATIC_FOLDER = Path(__file__).parent / "static"
+# Serves the demo page's scripts and styles.
+app.mount("/static", StaticFiles(directory=STATIC_FOLDER), name="static")
+
+
+@app.get("/demo", include_in_schema=False)
+async def demo():
+    """A page that plays one real delivery through this API, step by step."""
+    return FileResponse(STATIC_FOLDER / "demo.html", media_type="text/html")
 
 
 @app.get("/health", tags=["health"])

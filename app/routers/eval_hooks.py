@@ -4,18 +4,22 @@ They only exist when EVAL_HOOKS_ENABLED=true. Otherwise every call returns 404,
 as if the route did not exist, so the hook is never open by accident.
 """
 
+import json
 import math
 import random
+import time
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from app import locations
 from app.config import settings
 from app.db import get_pool
 from app.errors import ApiError
-from app.security import NO_PASSWORD_MARKER, create_token
+from app.orders_common import fetch_order_for_user
+from app.routers.payments import expected_signature, process_webhook
+from app.security import NO_PASSWORD_MARKER, CurrentUser, create_token, get_current_user
 
 router = APIRouter(prefix="/api/eval", tags=["eval test hooks"])
 
@@ -112,3 +116,30 @@ async def create_actors(body: ActorsRequest):
     # Riders start online at their random position, so dispatch can use them at once.
     await locations.save_many_locations(rider_points)
     return result
+
+
+class MockPaymentRequest(BaseModel):
+    order_id: str
+
+
+@router.post("/pay")
+async def mock_payment(body: MockPaymentRequest, user: CurrentUser = Depends(get_current_user)):
+    """Plays the mock payment provider for the /demo page.
+
+    It signs a payment.succeeded event and sends it through the real webhook code, so the
+    signature check runs as usual and the secret never reaches the browser.
+    """
+    if not settings.eval_hooks_enabled:
+        raise ApiError(404, "NOT_FOUND", "Not found")
+    async with get_pool().acquire() as conn:
+        order = await fetch_order_for_user(conn, body.order_id, user)
+
+    event = {
+        "id": "evt_demo_" + uuid.uuid4().hex,
+        "type": "payment.succeeded",
+        "data": {"order_id": str(order["id"]), "amount": float(order["total"])},
+    }
+    raw_body = json.dumps(event).encode("utf-8")
+    timestamp = int(time.time())
+    signature = expected_signature(settings.payment_webhook_secret, timestamp, raw_body)
+    return await process_webhook(raw_body, "t=" + str(timestamp) + ",v1=" + signature)

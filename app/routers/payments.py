@@ -110,7 +110,11 @@ def read_event(raw_body):
 async def payment_webhook(request: Request):
     # We must sign-check the exact bytes received, not a re-encoded copy.
     raw_body = await request.body()
-    verify_signature(request.headers.get("X-Signature"), raw_body)
+    return await process_webhook(raw_body, request.headers.get("X-Signature"))
+
+
+async def process_webhook(raw_body, signature_header):
+    verify_signature(signature_header, raw_body)
 
     event_id, event_type, order_id_text, amount = read_event(raw_body)
     order_id = parse_uuid(order_id_text, "Order")

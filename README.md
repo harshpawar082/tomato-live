@@ -4,6 +4,7 @@ Backend for a food delivery platform. Customers place orders, restaurants accept
 
 **Stack:** Python 3.13, FastAPI, Postgres 16, Redis 7, Docker.
 API docs (OpenAPI): `/docs`
+Watch one order live: `/demo` plays real deliveries through this API on a map of Gwalior, by itself or step by step (needs `EVAL_HOOKS_ENABLED=true`). Map: Leaflet and OpenStreetMap.
 
 ## Run locally
 
@@ -66,6 +67,7 @@ All errors use one format:
 | POST | `/api/riders/:id/offers/:offerId/accept` | that rider, admin | `409 OFFER_EXPIRED` after 30 s |
 | POST | `/api/riders/:id/offers/:offerId/decline` | that rider, admin | moves to the next rider at once |
 | GET | `/api/riders/nearby?lat=&lng=&radius_km=` | admin | online riders, nearest first |
+| POST | `/api/eval/pay` | order's owner | plays the mock payment provider for `/demo`, only when `EVAL_HOOKS_ENABLED=true` |
 | POST | `/api/eval/actors` | test hook | only when `EVAL_HOOKS_ENABLED=true` |
 
 Create order body:

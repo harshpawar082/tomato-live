@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato Live: follow one order</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='9' r='6' fill='%23d3321d'/><path d='M8 4 5 2m3 2 3-2' stroke='%231f6b48' stroke-width='2'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/static/leaflet/leaflet.css">
+<style>
+  :root {
+    --land: #d5e0dc; --halo: #ffffff;
+    --ink: #1c2f33; --soft: #53676b; --tomato: #c92f1b; --leaf: #14663f; --paper: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 430px;
+         font: 17px/1.4 "Barlow Semi Condensed", "Avenir Next Condensed", "Arial Narrow", sans-serif;
+         color: var(--ink); background: var(--land); }
+  button { font: inherit; cursor: pointer; }
+  :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+  /* Map */
+  .city { position: relative; overflow: hidden; min-height: 0; }
+  #map { position: absolute; inset: 0; background: var(--land); font: inherit; }
+  .leaflet-tile-pane { filter: saturate(.55) contrast(.94) brightness(1.04); }     /* calmer map, so the order stands out */
+  .leaflet-container .leaflet-control-attribution { font-size: 12px; }
+  .phone { position: absolute; z-index: 500; top: 24px; left: 24px; max-width: min(380px, calc(100% - 48px));
+           background: var(--paper); padding: 14px 18px 16px; border-radius: 4px 18px 18px 18px; }
+  .phone h1 { margin: 0; font-size: 28px; line-height: 1.12; font-weight: 700; letter-spacing: -.01em; }
+  .phone p { margin: 5px 0 0; color: var(--soft); }
+  .phone p.who { margin: 0 0 4px; color: var(--ink); font-weight: 600; }
+  .progress { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; margin: 12px 0 0; padding: 0; list-style: none; font-size: 14px; color: var(--soft); }
+  .progress li { border-top: 5px solid var(--land); padding-top: 3px; }
+  .progress li.done { border-color: var(--leaf); color: var(--ink); }
+  .controls { position: absolute; z-index: 500; left: 24px; right: 24px; bottom: 30px; pointer-events: none; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .controls > * { pointer-events: auto; }
+  .controls button { border: 2px solid var(--ink); background: var(--paper); color: var(--ink);
+                     padding: 11px 18px; font-weight: 600; font-size: 18px; border-radius: 8px; }
+  .controls button.main { background: var(--ink); color: #fff; }
+  .controls button:hover { background: var(--land); } .controls button.main:hover { background: #31494e; }
+  .controls span { background: var(--paper); padding: 9px 14px; border-radius: 8px; }
+
+  .pin { position: relative; }
+  .pin svg { position: absolute; left: -26px; top: -26px; width: 52px; height: 52px; overflow: visible; }
+  .pin span { position: absolute; top: 27px; left: 0; transform: translateX(-50%); white-space: nowrap; font-weight: 700; font-size: 16px; line-height: 1; color: var(--ink);
+              text-shadow: 0 0 3px var(--halo), 0 0 3px var(--halo), 0 0 3px var(--halo), 0 0 5px var(--halo), 0 0 5px var(--halo); }
+  .pin.home span { top: auto; bottom: 25px; }
+  .rider .body { fill: var(--paper); stroke: var(--ink); stroke-width: 2.5; }
+  .rider .bike { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .rider .box { fill: var(--tomato); stroke: none; }
+  .rider .timer { fill: none; stroke: var(--tomato); stroke-width: 5; visibility: hidden; transform: rotate(-90deg); transform-origin: 26px 26px; }
+  .rider.asked .body { fill: #ffe27a; } .rider.asked .timer { visibility: visible; }
+  .rider.chosen .body { fill: var(--leaf); stroke: var(--paper); } .rider.chosen .bike { stroke: #fff; }
+  .rider.passed { opacity: .5; }
+
+  /* Bill */
+  .side { min-height: 0; padding: 24px 24px 0 0; display: flex; }
+  .bill { flex: 1; min-height: 0; overflow-y: auto; background: var(--paper); padding: 22px 24px 40px;
+          clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); scrollbar-width: thin; }
+  .bill header { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding-bottom: 14px; border-bottom: 2px dashed var(--soft); }
+  .bill h2 { margin: 0; font-size: 22px; font-weight: 700; grid-column: 1 / -1; }
+  .bill header span:nth-of-type(even) { text-align: right; }
+  .bill header .total { font-weight: 700; }
+  .bill ol { list-style: none; margin: 0; padding: 0; }
+  .bill li { padding: 14px 0; border-bottom: 1px dashed #b7c4c1; }
+  .bill li strong { display: block; font-size: 19px; line-height: 1.25; }
+  .bill li p { margin: 3px 0 0; color: var(--soft); }
+  .call { margin-top: 8px; }
+  .call summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; list-style: none; }
+  .call summary::-webkit-details-marker { display: none; }
+  .call code, .call pre { font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .call code { flex: 1; min-width: 0; overflow-wrap: anywhere; text-decoration: underline; text-decoration-color: #b7c4c1; text-underline-offset: 3px; }
+  .call b { font-weight: 600; color: var(--leaf); white-space: nowrap; }
+  .call.refused b { color: var(--tomato); }
+  .call pre { margin: 8px 0 0; padding: 10px 12px; background: #eef3f1; overflow-x: auto; max-height: 260px; }
+  .empty { color: var(--soft); padding-top: 14px; }
+
+  @media (max-width: 860px) {
+    .leaflet-control-zoom { display: none; }     /* phones pinch to zoom */
+    .pin span { font-size: 14px; }
+    body { height: auto; min-height: 100dvh; grid-template-columns: 1fr; grid-template-rows: 62dvh auto; }
+    .side { padding: 0; } .bill { overflow: visible; }
+    .phone { top: 12px; left: 12px; padding: 10px 14px 12px; max-width: calc(100% - 24px); } .phone h1 { font-size: 22px; }
+    .controls { left: 12px; right: 12px; bottom: 22px; gap: 8px; } .controls button { padding: 10px 14px; font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+<main class="city">
+  <div id="map" role="region" aria-label="Live map of the delivery"></div>
+  <section class="phone" aria-live="polite">
+    <p class="who" id="who">Gwalior</p>
+    <h1 id="headline">Getting the first order ready</h1>
+    <p id="subline">Every step is a real request to this server.</p>
+    <ol class="progress" id="progress"><li>Ordered</li><li>Cooking</li><li>Ready</li><li>Riding</li><li>Delivered</li></ol>
+  </section>
+  <div class="controls" id="controls"></div>
+</main>
+<aside class="side">
+  <section class="bill" id="bill" tabindex="0" aria-label="Steps of this order">
+    <header id="billHead"><h2>New order</h2></header>
+    <p class="empty" id="empty">Each step is added here as it happens, with the request behind it.</p>
+    <ol id="steps"></ol>
+  </section>
+</aside>
+
+<script src="/static/leaflet/leaflet.js"></script>
+<script src="/static/demo-scenes.js"></script>
+<script>
+// ---------- Small helpers ----------
+const $ = function (id) { return document.getElementById(id); };
+const sleep = function (ms) { return new Promise(function (done) { setTimeout(done, ms); }); };
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const STAGES = ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"];
+const DRIVE_STEPS = 14;      // pings per ride
+const DRIVE_MS = 700;        // pause between two pings
+
+let runId = 0;               // a new run makes every loop of the old one stop
+let stepByStep = false;
+let answerNow = null;        // finishes the open question when the viewer switches to autoplay
+let shift = { lat: 0, lng: 0 };
+let riders = [];
+
+// Two people may play the demo at once, and dispatch would mix up their riders. So every run
+// sends the server coordinates moved by a random distance, and the map moves them back.
+function toApi(point) { return { lat: point.lat + shift.lat, lng: point.lng + shift.lng }; }
+function fromApi(point) { return L.latLng(point.lat - shift.lat, point.lng - shift.lng); }
+
+/** Decodes a route stored in Google's "encoded polyline" format into map points. */
+function decodeRoute(text) {
+  const points = [];
+  let i = 0, lat = 0, lng = 0;
+  function next() {
+    let shiftBits = 0, value = 0, byte;
+    do {
+      byte = text.charCodeAt(i++) - 63;
+      value |= (byte & 31) << shiftBits;
+      shiftBits += 5;
+    } while (byte >= 32);
+    return value & 1 ? ~(value >> 1) : value >> 1;
+  }
+  while (i < text.length) { lat += next(); lng += next(); points.push(L.latLng(lat / 1e5, lng / 1e5)); }
+  return points;
+}
+/** A route that can answer "where is the point after this many metres?" */
+function makeRoad(points) {
+  const at = [0];
+  for (let i = 1; i < points.length; i++) at.push(at[i - 1] + points[i].distanceTo(points[i - 1]));
+  return {
+    points: points, length: at[at.length - 1],
+    pointAt: function (metres) {
+      let i = 1;
+      while (i < at.length - 1 && at[i] < metres) i++;
+      const part = Math.min(1, Math.max(0, (metres - at[i - 1]) / (at[i] - at[i - 1] || 1)));
+      return L.latLng(points[i - 1].lat + (points[i].lat - points[i - 1].lat) * part, points[i - 1].lng + (points[i].lng - points[i - 1].lng) * part);
+    },
+    rest: function (metres) {
+      const left = [this.pointAt(metres)];
+      for (let i = 0; i < points.length; i++) if (at[i] > metres) left.push(points[i]);
+      return left;
+    },
+    /** How far along the road is this point? Used to place a position reported by the server. */
+    metresAt: function (point, from) {
+      // Search forwards only: a road may pass the same spot twice, for example around a U-turn.
+      let best = from, bestGap = Infinity;
+      for (let m = from; m <= this.length; m += 10) {
+        const gap = this.pointAt(m).distanceTo(point);
+        if (gap < bestGap) { bestGap = gap; best = m; }
+      }
+      return best;
+    },
+  };
+}
+
+// ---------- The map ----------
+const map = L.map("map", { zoomControl: false, zoomSnap: .25 }).setView([26.2183, 78.1828], 13);
+L.control.zoom({ position: "topright" }).addTo(map);
+map.attributionControl.setPrefix('<a href="https://leafletjs.com">Leaflet</a>');
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+}).addTo(map);
+const scene = L.layerGroup().addTo(map);
+let routeLine = null, searchRing = null, searchTimer = null;
+
+function pin(point, look, label, drawing, level) {
+  const box = document.createElement("div");
+  box.className = "pin " + look;
+  box.innerHTML = '<svg viewBox="0 0 52 52" aria-hidden="true">' + drawing + "</svg><span></span>";
+  box.lastChild.textContent = label;
+  return L.marker(point, { icon: L.divIcon({ html: box, className: "", iconSize: [0, 0] }), interactive: false, keyboard: false, zIndexOffset: level }).addTo(scene);
+}
+const SHOP = '<rect x="8" y="14" width="36" height="28" fill="#fff" stroke="#1c2f33" stroke-width="2.5"/><path d="M4 11h44v10a7.3 7.3 0 0 1-14.6 0 7.3 7.3 0 0 1-14.7 0A7.3 7.3 0 0 1 4 21z" fill="#c92f1b" stroke="#1c2f33" stroke-width="2.2"/>';
+const HOUSE = '<path d="M6 26 26 7l20 19v19H6z" fill="#fff" stroke="#1c2f33" stroke-width="2.5" stroke-linejoin="round"/><rect x="21" y="31" width="10" height="14" fill="#1c2f33"/>';
+const SCOOTER = '<circle class="timer" cx="26" cy="26" r="23" pathLength="100" stroke-dasharray="0 100"/><circle class="body" cx="26" cy="26" r="18"/>' +
+  '<rect class="box" x="14" y="17" width="9" height="8" rx="1"/><path class="bike" d="M15 28h9l3 5h5l-3-14h-4"/><circle class="bike" cx="18" cy="33" r="3"/><circle class="bike" cx="35" cy="33" r="3"/>';
+
+function showArea(points, animate) {
+  const small = map.getSize().x < 560;
+  map.fitBounds(L.latLngBounds(points), {
+    paddingTopLeft: small ? [66, 200] : [90, 215], paddingBottomRight: small ? [56, 110] : [90, 120],
+    animate: animate && !calm, duration: .8, maxZoom: 16,
+  });
+}
+function drawScene(plan) {
+  scene.clearLayers(); clearInterval(searchTimer);
+  const trip = makeRoad(decodeRoute(plan.trip));
+  const shop = trip.points[0], home = trip.points[trip.points.length - 1];
+  pin(shop, "shop", plan.restaurant, SHOP, 100);
+  pin(home, "home", plan.customer + "'s home", HOUSE, 100);
+  routeLine = L.polyline([], { color: "#14663f", weight: 6, opacity: .85, lineJoin: "round", lineCap: "round" }).addTo(scene);
+  riders = plan.riders.map(function (one) {
+    const road = makeRoad(decodeRoute(one.route));
+    const marker = pin(road.points[0], "rider", one.name, SCOOTER, 300);
+    const node = marker.getElement().querySelector(".pin");
+    return { name: one.name, road: road, metres: 0, spot: road.points[0], marker: marker, node: node, timer: node.querySelector(".timer") };
+  });
+  showArea(riders.map(function (rider) { return rider.spot; }).concat([shop, home]), true);
+  return { trip: trip, shop: shop, home: home };
+}
+function mark(rider, look) { rider.node.className = "pin rider " + look; }
+
+function startSearch(point) {
+  searchRing = L.circle(point, { radius: 50, color: "#c92f1b", weight: 2, fillOpacity: .08 }).addTo(scene);
+  let radius = 50;
+  searchTimer = setInterval(function () { radius = radius > 1900 ? 50 : radius + 60; searchRing.setRadius(radius); }, 40);
+}
+function stopSearch() { clearInterval(searchTimer); if (searchRing) searchRing.remove(); searchRing = null; }
+
+/** Glides a rider along the road to the position the server reported. */
+function glide(rider, point) {
+  const from = rider.metres, to = rider.road.metresAt(point, rider.metres);
+  if (to <= from) return;
+  const started = performance.now(), length = calm ? 1 : Math.max(500, Math.min(2500, started - (rider.lastMove || started - 1000)));
+  rider.lastMove = started;
+  const turn = rider.turn = (rider.turn || 0) + 1;
+  requestAnimationFrame(function frame(now) {
+    if (turn !== rider.turn) return;
+    const part = Math.min(1, Math.max(0, (now - started) / length));
+    rider.metres = from + (to - from) * part;
+    rider.marker.setLatLng(rider.road.pointAt(rider.metres));
+    routeLine.setLatLngs(rider.road.rest(rider.metres));
+    if (part < 1) requestAnimationFrame(frame);
+  });
+}
+
+// ---------- Talking to the API ----------
+async function api(method, path, actor, body, extraHeaders) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, extraHeaders);
+  if (actor) headers.Authorization = "Bearer " + actor.token;
+  const started = performance.now();
+  const response = await fetch(path, { method: method, headers: headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await response.json();
+  return { ok: response.ok, code: response.status, data: data, method: method, path: path, ms: Math.round(performance.now() - started) };
+}
+function mustWork(result) {
+  if (!result.ok) throw new Error(result.data.error ? result.data.error.message : "The server answered " + result.code);
+  return result;
+}
+
+function addStep(title, note, result) {
+  $("empty").hidden = true;
+  const item = document.createElement("li");
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  const p = document.createElement("p");
+  p.textContent = note;
+  item.append(strong, p);
+  if (result) {
+    const details = document.createElement("details");
+    details.className = result.ok ? "call" : "call refused";
+    const summary = document.createElement("summary");
+    const code = document.createElement("code");
+    code.textContent = result.method + " " + result.path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, function (id) { return id.slice(0, 6); })
+      .replaceAll("/", "/\u200b");           // long addresses wrap after a slash
+    const status = document.createElement("b");
+    status.textContent = result.code + ", " + result.ms + " ms";
+    summary.append(code, status);
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(result.data, null, 2);
+    details.append(summary, pre);
+    item.append(details);
+  }
+  $("steps").append(item);
+  $("bill").scrollTo({ top: $("bill").scrollHeight, behavior: "smooth" });
+}
+
+function say(headline, subline) { $("headline").textContent = headline; $("subline").textContent = subline; }
+function showStage(status) {
+  const reached = STAGES.indexOf(status);
+  Array.from($("progress").children).forEach(function (item, i) { item.className = i <= reached ? "done" : ""; });
+}
+function showBill(plan, title) {
+  const head = document.createElement("header");
+  head.id = "billHead";
+  function add(tag, text, look) { const node = document.createElement(tag); node.textContent = text; if (look) node.className = look; head.append(node); }
+  let total = 0;
+  add("h2", title);
+  for (const item of plan.items) {
+    total += item.quantity * item.price;
+    add("span", item.quantity + " " + item.name); add("span", "₹" + item.quantity * item.price);
+  }
+  add("span", "Total", "total"); add("span", "₹" + total, "total");
+  $("billHead").replaceWith(head);
+}
+
+function switchButton() {
+  // Always there while an order runs: change between autoplay and step by step.
+  const button = document.createElement("button");
+  button.textContent = stepByStep ? "Play by itself" : "Go step by step";
+  button.onclick = function () {
+    stepByStep = !stepByStep;
+    button.textContent = stepByStep ? "Play by itself" : "Go step by step";
+    if (!stepByStep && answerNow) answerNow();
+  };
+  return button;
+}
+function note(text) {
+  const span = document.createElement("span");
+  span.textContent = text;
+  $("controls").replaceChildren(span, switchButton());
+}
+/** Shows buttons and waits for a click. choices: [[label, value], ...], the first is the main one. */
+function choose(choices, final) {
+  return new Promise(function (done) {
+    function finish(value) { answerNow = null; $("controls").replaceChildren(); done(value); }
+    const buttons = choices.map(function (choice, i) {
+      const button = document.createElement("button");
+      button.textContent = choice[0];
+      if (i === 0) button.className = "main";
+      button.onclick = function () { finish(choice[1]); };
+      return button;
+    });
+    if (!final) { answerNow = function () { finish(choices[0][1]); }; buttons.push(switchButton()); }
+    $("controls").replaceChildren(...buttons);
+  });
+}
+async function pause(label) {
+  if (stepByStep) await choose([[label, true]]);
+  else await sleep(1300);
+  note("Working...");
+}
+
+/** The customer's live tracking stream (Server-Sent Events). fetch is used because EventSource cannot send a token. */
+async function watch(order, customer, onEvent) {
+  const response = await fetch("/api/orders/" + order.id + "/track", { headers: { Authorization: "Bearer " + customer.token } });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) return;
+    buffer += chunk.value;
+    let end;
+    while ((end = buffer.indexOf("\n\n")) >= 0) {
+      const lines = buffer.slice(0, end).split("\n");
+      buffer = buffer.slice(end + 2);
+      onEvent(lines[0].replace("event: ", ""), JSON.parse(lines[1].replace("data: ", "")));
+    }
+  }
+}
+
+// ---------- One order, start to finish ----------
+async function ping(rider) {
+  return api("POST", "/api/riders/" + rider.id + "/location", rider, toApi(rider.spot));
+}
+async function keepPinging(myRun) {
+  while (myRun === runId) {
+    await sleep(5000);
+    for (const rider of riders) if (!rider.driving && rider.id && myRun === runId) ping(rider).catch(function () {});
+  }
+}
+async function waitForOffer(orderId, skipOfferId) {
+  while (true) {
+    const answers = await Promise.all(riders.map(function (rider) { return api("GET", "/api/riders/" + rider.id + "/offers", rider); }));
+    for (let i = 0; i < riders.length; i++) {
+      for (const offer of mustWork(answers[i]).data.offers) {
+        if (offer.order_id === orderId && offer.offer_id !== skipOfferId) return { rider: riders[i], offer: offer, result: answers[i] };
+      }
+    }
+    await sleep(400);
+  }
+}
+function startTimer(rider, offer) {
+  // The ring shrinks as the 30 seconds run out.
+  const total = new Date(offer.expires_at) - new Date(offer.offered_at);
+  const ends = Date.now() + total;
+  rider.countdown = setInterval(function () {
+    const left = Math.max(0, ends - Date.now()) / total * 100;
+    rider.timer.setAttribute("stroke-dasharray", left + " 100");
+  }, 100);
+}
+function stopTimer(rider) { clearInterval(rider.countdown); rider.timer.setAttribute("stroke-dasharray", "0 100"); }
+
+/** Rides a road: one real location ping per step. The marker moves only when the customer's stream reports it. */
+async function drive(rider, road, myRun) {
+  rider.road = road; rider.metres = 0; rider.lastMove = 0;
+  routeLine.setLatLngs(road.points);
+  showArea(road.points, true);
+  for (let i = 1; i <= DRIVE_STEPS; i++) {
+    if (myRun !== runId) return;
+    rider.spot = road.pointAt(road.length * i / DRIVE_STEPS);
+    mustWork(await ping(rider));
+    await sleep(DRIVE_MS);
+  }
+  await sleep(700);
+}
+
+async function run(plan) {
+  const myRun = ++runId;
+  $("steps").replaceChildren(); $("empty").hidden = false;
+  shift = { lat: Math.random() * .8 - .4, lng: Math.random() * .8 - .4 };
+  const town = drawScene(plan);
+  $("who").textContent = plan.customer + " orders from " + plan.restaurant;
+  showBill(plan, "New order"); showStage("");
+  say("Five riders are nearby", "Nothing is ordered yet.");
+  note("Bringing five riders online...");
+
+  const setup = await api("POST", "/api/eval/actors", null, { riders: riders.length, restaurants: 1, customers: 1, near: toApi(town.shop), rider_capacity: 2 });
+  if (setup.code === 404) throw new Error("The demo needs EVAL_HOOKS_ENABLED=true on the server.");
+  mustWork(setup);
+  const customer = setup.data.customers[0], restaurant = setup.data.restaurants[0];
+  riders.forEach(function (rider, i) { rider.id = setup.data.riders[i].id; rider.token = setup.data.riders[i].token; });
+  const pings = await Promise.all(riders.map(ping));
+  keepPinging(myRun);
+  addStep("Five riders are online", "Each sends its position every 5 seconds. Positions are kept in Redis, not in the database.", mustWork(pings[0]));
+
+  await pause("Place the order");
+  const created = mustWork(await api("POST", "/api/orders", customer, {
+    restaurant_id: restaurant.id, delivery: toApi(town.home), items: plan.items,
+  }, { "Idempotency-Key": crypto.randomUUID() }));
+  const order = created.data, statusPath = "/api/orders/" + order.id + "/status";
+  showBill(plan, "Order " + order.id.slice(0, 6));
+  addStep(plan.customer + " places the order", "The Idempotency-Key header makes sure a repeated tap never creates a second order.", created);
+
+  let assigned = null;
+  watch(order, customer, function (kind, data) {
+    if (myRun !== runId) return;
+    const minutes = Math.max(1, Math.ceil(data.eta_seconds / 60)) + " min";
+    showStage(data.status);
+    if (data.status === "PLACED") say("Order placed", data.payment_status === "PAID" ? "Paid. Waiting for the restaurant." : "Waiting for payment.");
+    if (data.status === "ACCEPTED") say(plan.restaurant + " is cooking", "Arriving in about " + minutes);
+    if (data.status === "READY" && !data.rider_id) say("Finding a rider", "The food is ready.");
+    if (data.status === "READY" && data.rider_id) say((assigned ? assigned.name : "The rider") + " is going to the restaurant", "Arriving in about " + minutes);
+    if (data.status === "PICKED_UP") say((assigned ? assigned.name : "The rider") + " is bringing the food", "Arriving in about " + minutes);
+    if (data.status === "DELIVERED") say("Delivered to " + plan.customer, "The tracking stream has closed.");
+    if (assigned && data.rider_location) glide(assigned, fromApi(data.rider_location));
+  }).catch(function () {});
+
+  await pause("Pay for it");
+  const paid = mustWork(await api("POST", "/api/eval/pay", customer, { order_id: order.id }));
+  addStep("The payment goes through", "The payment provider sends a signed message. A forged or replayed one is refused.", paid);
+
+  await pause("Restaurant accepts");
+  addStep(plan.restaurant + " accepts", "Only possible after payment. The order can only move along allowed steps.",
+          mustWork(await api("POST", statusPath, restaurant, { status: "ACCEPTED" })));
+
+  await pause("Food is ready");
+  const ready = mustWork(await api("POST", statusPath, restaurant, { status: "READY" }));
+  addStep("The food is ready", "This request only puts the order in a queue. A background worker looks for a rider.", ready);
+  startSearch(town.shop);
+  note("Looking for the nearest free rider...");
+
+  let skip = null;
+  while (!assigned) {
+    const found = await waitForOffer(order.id, skip);
+    if (!stepByStep) await sleep(1500);
+    stopSearch();
+    mark(found.rider, "asked"); startTimer(found.rider, found.offer);
+    const wait = (new Date(found.offer.offered_at) - new Date(ready.data.timestamps.ready_at)) / 1000;
+    addStep(found.rider.name + " is asked first".replace("first", skip ? "next" : "first"),
+            (skip ? "The next free rider gets the offer. " : "The nearest free rider, offered " + wait.toFixed(2) + " s after the food was ready. ") + "There are 30 seconds to answer.", found.result);
+    const path = "/api/riders/" + found.rider.id + "/offers/" + found.offer.offer_id;
+
+    let answer = "accept";
+    if (stepByStep) {
+      answer = await choose([[found.rider.name + " accepts", "accept"], [found.rider.name + " declines", "decline"], ["Ignore it for 30 seconds", "ignore"]]);
+    } else {
+      note(found.rider.name + " has 30 seconds to answer");
+      await sleep(1600);
+    }
+
+    if (answer === "accept") {
+      const accepted = await api("POST", path + "/accept", found.rider);
+      stopTimer(found.rider);
+      if (accepted.ok) {
+        assigned = found.rider;
+        for (const rider of riders) if (rider !== assigned) mark(rider, "passed");
+        mark(assigned, "chosen");
+        addStep(assigned.name + " gets the order", "The order's row is locked while this is saved, so no second rider can take it.", accepted);
+        break;
+      }
+      addStep(found.rider.name + " was too late", "The 30 seconds were over, so the server refused.", accepted);
+    } else if (answer === "decline") {
+      stopTimer(found.rider);
+      addStep(found.rider.name + " declines", "The offer moves on straight away.", mustWork(await api("POST", path + "/decline", found.rider)));
+    } else {
+      note(found.rider.name + " is not answering. Waiting for the 30 seconds to run out...");
+      const next = await waitForOffer(order.id, found.offer.offer_id);
+      stopTimer(found.rider);
+      addStep(found.rider.name + " taps accept too late", "The offer had expired and is already with " + next.rider.name + ". The server refuses the late answer.",
+              await api("POST", path + "/accept", found.rider));
+    }
+    mark(found.rider, "passed");
+    skip = found.offer.offer_id;
+    note("Looking for the next rider...");
+  }
+
+  assigned.driving = true;
+  note(assigned.name + " is riding to " + plan.restaurant);
+  await drive(assigned, assigned.road, myRun);
+  await pause("Pick up the food");
+  addStep(assigned.name + " picks up the food", "Only the assigned rider may do this.", mustWork(await api("POST", statusPath, assigned, { status: "PICKED_UP" })));
+  note(assigned.name + " is riding to " + plan.customer);
+  await drive(assigned, town.trip, myRun);
+  await pause("Hand it over");
+  addStep("Delivered", assigned.name + " is free for the next order.", mustWork(await api("POST", statusPath, assigned, { status: "DELIVERED" })));
+  routeLine.setLatLngs([]);
+  assigned.driving = false;
+}
+
+/** Opens by itself: plays the three orders one after another, then waits. */
+async function start() {
+  let next = 0;
+  while (true) {
+    let failed = false;
+    try { await run(SCENES[next % SCENES.length]); }
+    catch (error) {
+      failed = true;
+      stopSearch();
+      say("The order stopped", error.message + " Check the connection and try again.");
+    }
+    for (const rider of riders) stopTimer(rider);
+    next++;
+    if (!failed && !stepByStep && next % SCENES.length !== 0) {
+      note("Next order in a moment...");
+      await sleep(4000);
+    } else {
+      runId++;               // stops the background pings while nobody is watching
+      stepByStep = await choose([["Play the next order", false], ["Next order, step by step", true]], true);
+    }
+  }
+}
+start();
+</script>
+</body>
+</html>
