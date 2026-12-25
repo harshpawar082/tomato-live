@@ -36,6 +36,8 @@ class Settings:
         # Stop offering an order that found no rider for this long. It stays READY and is
         # listed under /api/ops/delays, so a person can decide. Old orders never block riders.
         self.dispatch_give_up_minutes = float(os.getenv("DISPATCH_GIVE_UP_MINUTES", "10"))
+        # Token bucket limits, see app/rate_limit.py.
+        self.rate_limit_enabled = read_bool("RATE_LIMIT_ENABLED", True)
         # Background jobs run inside the API process. The tests start them by hand.
         self.background_jobs_enabled = read_bool("BACKGROUND_JOBS_ENABLED", True)
 

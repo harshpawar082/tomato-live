@@ -1,11 +1,12 @@
 """Register, log in, and see who you are."""
 
 import asyncpg
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from app.db import get_pool
 from app.errors import ApiError
+from app.rate_limit import check_rate_limit
 from app.security import CurrentUser, create_token, get_current_user, hash_password, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -40,7 +41,12 @@ def user_to_json(row):
 
 
 @router.post("/register", status_code=201)
-async def register(body: RegisterRequest):
+async def register(body: RegisterRequest, request: Request):
+    # Behind the hosting proxy, X-Real-IP holds the visitor's address.
+    address = request.headers.get("X-Real-IP")
+    if address is None and request.client is not None:
+        address = request.client.host
+    await check_rate_limit("register", address)
     if body.role == "restaurant":
         if body.lat is None or body.lng is None:
             raise ApiError(400, "VALIDATION_ERROR", "A restaurant needs lat and lng")
@@ -82,6 +88,7 @@ async def register(body: RegisterRequest):
 @router.post("/login")
 async def login(body: LoginRequest):
     email = body.email.strip().lower()
+    await check_rate_limit("login", email)
     pool = get_pool()
     user = await pool.fetchrow(
         "SELECT id, email, name, role, password_hash FROM users WHERE email = $1", email

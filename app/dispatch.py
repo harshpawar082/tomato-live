@@ -21,7 +21,7 @@ import asyncio
 import logging
 import time
 
-from app import dispatch_queue
+from app import batching, dispatch_queue, surge
 from app.config import settings
 from app.db import get_pool
 from app.errors import ApiError
@@ -31,30 +31,64 @@ logger = logging.getLogger("tomato")
 
 JOBS_AT_ONCE = 10                 # orders one worker handles in parallel
 IDLE_SLEEP_SECONDS = 0.1          # pause when the queue has nothing due
-NO_RIDER_RETRY_SECONDS = 2        # wait before looking again when everyone is busy
 DECLINE_COOLDOWN_SECONDS = 60     # do not offer the same order again right after "no"
 SAFETY_NET_EVERY_SECONDS = 10
 
 
 # ---------- Finding a rider ----------
 
+class Choice:
+    """The rider picked for an order, and why."""
+
+    def __init__(self, rider_id, distance_km, batched_with):
+        self.rider_id = rider_id
+        self.distance_km = distance_km
+        self.batched_with = batched_with      # id of the order they already collect, or None
+
+
+async def load_free_riders(conn, order, rider_ids):
+    """Which of these riders have room? Free = orders being carried + open offers < capacity."""
+    return await conn.fetch(
+        """
+        SELECT r.id,
+               (SELECT count(*) FROM offers o
+                 WHERE o.order_id = $2 AND o.rider_id = r.id) AS times_offered
+        FROM riders r
+        WHERE r.id = ANY($1::uuid[])
+          AND r.active_load + (SELECT count(*) FROM offers p
+                                WHERE p.rider_id = r.id AND p.status = 'PENDING'
+                                  AND p.expires_at > clock_timestamp()) < r.capacity
+          AND NOT EXISTS (SELECT 1 FROM offers d
+                           WHERE d.order_id = $2 AND d.rider_id = r.id AND d.status = 'DECLINED'
+                             AND d.responded_at > clock_timestamp() - make_interval(secs => $3))
+        """,
+        rider_ids, order["id"], float(DECLINE_COOLDOWN_SECONDS),
+    )
+
+
 async def find_best_rider(conn, order):
-    """Nearest free rider as (rider_id, distance_km), or None.
+    """Returns (Choice or None, surge level).
 
     Free riders are ranked by, in this order:
       1. how often they were already offered this order, so after a timeout the next
          rider gets a chance;
       2. riders heard from in the last 12 s before quiet ones, whose phone may be gone;
-      3. distance.
+      3. riders already collecting an order on the same route (batching);
+      4. distance.
     """
-    # Usually one of the 50 nearest riders is free. If not, look at many more.
-    for limit in (50, 500):
-        nearby = await find_nearby_online_riders(
-            order["lat"], order["lng"], settings.dispatch_radius_km, limit
-        )
-        if len(nearby) == 0:
-            return None
+    radius = settings.dispatch_radius_km
+    waiting = await surge.count_waiting_orders(conn, order["lat"], order["lng"])
+    level = surge.surge_level(waiting, 0)
 
+    # Usually one of the 50 nearest riders is free. If not, look at many more, and in a
+    # surge also farther away.
+    searches = [(50, radius), (500, radius), (500, radius * surge.WIDER_RADIUS_FACTOR)]
+    for i in range(len(searches)):
+        limit, search_radius = searches[i]
+        if search_radius > radius and not surge.is_surge(level):
+            return None, level
+
+        nearby = await find_nearby_online_riders(order["lat"], order["lng"], search_radius, limit)
         rider_ids = []
         distance_of = {}
         is_quiet = {}
@@ -63,37 +97,31 @@ async def find_best_rider(conn, order):
             distance_of[item[0]] = item[1]
             is_quiet[item[0]] = item[2]
 
-        # Free = orders being carried + offers still open < capacity.
-        rows = await conn.fetch(
-            """
-            SELECT r.id,
-                   (SELECT count(*) FROM offers o
-                     WHERE o.order_id = $2 AND o.rider_id = r.id) AS times_offered
-            FROM riders r
-            WHERE r.id = ANY($1::uuid[])
-              AND r.active_load + (SELECT count(*) FROM offers p
-                                    WHERE p.rider_id = r.id AND p.status = 'PENDING'
-                                      AND p.expires_at > clock_timestamp()) < r.capacity
-              AND NOT EXISTS (SELECT 1 FROM offers d
-                               WHERE d.order_id = $2 AND d.rider_id = r.id AND d.status = 'DECLINED'
-                                 AND d.responded_at > clock_timestamp() - make_interval(secs => $3))
-            """,
-            rider_ids, order["id"], float(DECLINE_COOLDOWN_SECONDS),
-        )
+        rows = await load_free_riders(conn, order, rider_ids)
+        level = surge.surge_level(waiting, len(rows))
+        max_detour = batching.MAX_DETOUR_KM
+        if surge.is_surge(level):
+            max_detour = batching.MAX_DETOUR_IN_SURGE_KM
+        partners = await batching.find_batch_partners(conn, order, rider_ids, max_detour)
 
         best = None
         best_rank = None
         for row in rows:
-            distance = distance_of[str(row["id"])]
-            rank = (row["times_offered"], is_quiet[str(row["id"])], distance)    # compared left to right
+            rider_id = str(row["id"])
+            partner = partners.get(rider_id)
+            # Tuples are compared left to right, and False sorts before True.
+            rank = (row["times_offered"], is_quiet[rider_id], partner is None, distance_of[rider_id])
             if best_rank is None or rank < best_rank:
                 best_rank = rank
-                best = (row["id"], distance)
+                best = Choice(row["id"], distance_of[rider_id], partner)
+
+        if best is None:
+            continue
         looked_at_everyone = len(nearby) < limit
-        if looked_at_everyone or limit == 500:
-            return best
-        if best is not None and best_rank[0] == 0 and not best_rank[1]:
-            return best              # a new, active rider: no need to search further
+        found_new_active_rider = best_rank[0] == 0 and not best_rank[1]
+        if looked_at_everyone or found_new_active_rider or limit == 500:
+            return best, level
+    return None, level
 
 
 async def lock_rider_if_free(conn, rider_id):
@@ -119,7 +147,8 @@ async def process_order(order_id):
         async with conn.transaction():
             order = await conn.fetchrow(
                 """
-                SELECT o.id, o.status, o.rider_id, r.lat, r.lng,
+                SELECT o.id, o.status, o.rider_id, o.delivery_lat, o.delivery_lng, r.lat, r.lng,
+                       extract(epoch FROM clock_timestamp() - o.ready_at)::float AS waited_seconds,
                        o.ready_at < clock_timestamp() - make_interval(secs => $2) AS too_old
                 FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
                 WHERE o.id = $1
@@ -153,23 +182,22 @@ async def process_order(order_id):
                 await dispatch_queue.remove(order_id)
                 return
 
-            best = await find_best_rider(conn, order)
-            if best is None:
-                await dispatch_queue.schedule(order_id, time.time() + NO_RIDER_RETRY_SECONDS)
+            choice, level = await find_best_rider(conn, order)
+            if choice is None:
+                delay = surge.retry_delay(order["waited_seconds"], level)
+                await dispatch_queue.schedule(order_id, time.time() + delay)
                 return
-
-            rider_id = best[0]
-            distance_km = best[1]
-            if not await lock_rider_if_free(conn, rider_id):
+            if not await lock_rider_if_free(conn, choice.rider_id):
                 await dispatch_queue.schedule(order_id)     # lost the race: try again at once
                 return
 
             await conn.execute(
                 """
-                INSERT INTO offers (order_id, rider_id, distance_km, expires_at)
-                VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
+                INSERT INTO offers (order_id, rider_id, distance_km, batched_with, surge, expires_at)
+                VALUES ($1, $2, $3, $4, $5, clock_timestamp() + make_interval(secs => $6))
                 """,
-                order["id"], rider_id, distance_km, float(settings.offer_timeout_seconds),
+                order["id"], choice.rider_id, choice.distance_km, choice.batched_with, level,
+                float(settings.offer_timeout_seconds),
             )
             # Come back when the offer runs out. This is done BEFORE the commit, so a
             # fast "decline" (which reschedules to now) can never be overwritten by us.
@@ -312,7 +340,7 @@ async def decline_offer(rider_id, offer_id):
 async def list_open_offers(rider_id):
     return await get_pool().fetch(
         """
-        SELECT id, order_id, distance_km, created_at, expires_at FROM offers
+        SELECT id, order_id, distance_km, batched_with, surge, created_at, expires_at FROM offers
         WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > clock_timestamp()
         ORDER BY created_at
         """,

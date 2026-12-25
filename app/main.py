@@ -36,6 +36,38 @@ async def create_admin_if_configured():
     )
 
 
+DEMO_PASSWORD = "tomato-demo"
+DEMO_USERS = (
+    ("customer@demo.tomato", "customer", "Demo customer"),
+    ("restaurant@demo.tomato", "restaurant", "Demo restaurant"),
+    ("rider@demo.tomato", "rider", "Demo rider"),
+)
+
+
+async def create_demo_users():
+    """Test logins listed in the README. Only on deployments with the eval hooks switched on."""
+    pool = db.get_pool()
+    async with pool.acquire() as conn:
+        for email, role, name in DEMO_USERS:
+            async with conn.transaction():
+                user_id = await conn.fetchval(
+                    """
+                    INSERT INTO users (email, password_hash, role, name, home_lat, home_lng)
+                    VALUES ($1, $2, $3, $4, 26.2183, 78.1828)
+                    ON CONFLICT (email) DO NOTHING RETURNING id
+                    """,
+                    email, hash_password(DEMO_PASSWORD), role, name,
+                )
+                if user_id is None:
+                    continue                 # created by an earlier start
+                if role == "restaurant":
+                    await conn.execute(
+                        "INSERT INTO restaurants (id, name, lat, lng) VALUES ($1, $2, 26.2183, 78.1828)", user_id, name
+                    )
+                if role == "rider":
+                    await conn.execute("INSERT INTO riders (id) VALUES ($1)", user_id)
+
+
 def start_background_jobs():
     return [
         asyncio.create_task(locations.run_offline_sweeper()),   # riders silent for 60 s go offline
@@ -58,6 +90,8 @@ async def lifespan(app):
     await db.connect_db()
     await redis_client.connect_redis()
     await create_admin_if_configured()
+    if settings.eval_hooks_enabled:
+        await create_demo_users()
     if settings.jwt_secret.startswith("dev-only") or len(settings.jwt_secret) < 32:
         logger.warning("JWT_SECRET is weak. Before deploying, set one made with: openssl rand -hex 32")
     jobs = []
@@ -74,7 +108,7 @@ async def lifespan(app):
 app = FastAPI(
     title="Tomato Live API",
     description="Order dispatch and live tracking backend.",
-    version="0.4.0",
+    version="1.0.0",
     docs_url="/docs",
     lifespan=lifespan,
 )

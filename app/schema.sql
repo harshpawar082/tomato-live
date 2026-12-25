@@ -111,3 +111,8 @@ CREATE INDEX IF NOT EXISTS orders_waiting_idx ON orders (ready_at) WHERE status 
 
 -- Day 4: the delivery time we promised when payment arrived. "Late" is measured against it.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS promised_at TIMESTAMPTZ;
+
+-- Day 5: why this offer was made. batched_with is the order the rider is already collecting
+-- on the same route; surge is waiting orders per free rider at that moment.
+ALTER TABLE offers ADD COLUMN IF NOT EXISTS batched_with UUID REFERENCES orders(id);
+ALTER TABLE offers ADD COLUMN IF NOT EXISTS surge DOUBLE PRECISION NOT NULL DEFAULT 0;

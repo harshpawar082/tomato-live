@@ -34,6 +34,29 @@ def ride_seconds(lat1, lng1, lat2, lng2):
     return haversine_km(lat1, lng1, lat2, lng2) * ROAD_FACTOR / SPEED_KMH * 3600
 
 
+# Joins the other order of the same rider, if there is one (o is the orders table).
+OTHER_STOP_JOIN = """
+    LEFT JOIN LATERAL (
+        SELECT b.delivery_lat AS other_lat, b.delivery_lng AS other_lng FROM orders b
+        WHERE b.rider_id = o.rider_id AND b.id <> o.id AND b.status IN ('READY', 'PICKED_UP')
+        ORDER BY b.assigned_at LIMIT 1
+    ) other ON true
+"""
+
+
+def ride_to_customer(order, lat, lng):
+    """Riding time from (lat, lng) to this customer, including a batched stop on the way."""
+    direct = ride_seconds(lat, lng, order["delivery_lat"], order["delivery_lng"])
+    other_lat = order.get("other_lat")
+    other_lng = order.get("other_lng")
+    if other_lat is None:
+        return direct
+    to_other = ride_seconds(lat, lng, other_lat, other_lng)
+    if to_other >= direct:
+        return direct                  # this customer is nearer, so they are served first
+    return to_other + ride_seconds(other_lat, other_lng, order["delivery_lat"], order["delivery_lng"])
+
+
 def estimate_seconds(order, position):
     """Seconds until delivery, or None if the order is cancelled.
 
@@ -46,14 +69,12 @@ def estimate_seconds(order, position):
     if status == "DELIVERED":
         return 0
 
-    restaurant_to_customer = ride_seconds(
-        order["restaurant_lat"], order["restaurant_lng"], order["delivery_lat"], order["delivery_lng"]
-    )
+    restaurant_to_customer = ride_to_customer(order, order["restaurant_lat"], order["restaurant_lng"])
 
     if status == "PICKED_UP":
         if position is None:
             return int(restaurant_to_customer)
-        return int(ride_seconds(position["lat"], position["lng"], order["delivery_lat"], order["delivery_lng"]))
+        return int(ride_to_customer(order, position["lat"], position["lng"]))
 
     if status == "READY":
         get_rider = GET_RIDER_SECONDS

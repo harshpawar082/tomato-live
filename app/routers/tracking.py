@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 
 from app import events, locations
 from app.db import get_pool
-from app.eta import estimate_seconds, utc_now
+from app.eta import OTHER_STOP_JOIN, estimate_seconds, utc_now
 from app.orders_common import fetch_order_for_user, iso_or_none
 from app.security import CurrentUser, get_current_user
 
@@ -30,11 +30,8 @@ REFRESH_SECONDS = 3
 async def load_tracked_order(order_id):
     """The order together with its restaurant's position."""
     return await get_pool().fetchrow(
-        """
-        SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
-        FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
-        WHERE o.id = $1
-        """,
+        "SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng, other.other_lat, other.other_lng"
+        " FROM orders o JOIN restaurants r ON r.id = o.restaurant_id " + OTHER_STOP_JOIN + " WHERE o.id = $1",
         order_id,
     )
 

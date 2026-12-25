@@ -57,6 +57,8 @@ class Simulation:
         self.delivered = set()
         self.carrying = {}         # rider_id -> number of orders right now
         self.ignored = 0
+        self.batched = 0           # offers for a second order on the same route
+        self.highest_surge = 0.0
         self.rejected = 0
         self.problems = []
         self.finished = False
@@ -232,6 +234,9 @@ class Simulation:
                         continue           # left over from an earlier run, not ours
                     if offer["order_id"] not in self.first_offer:
                         self.first_offer[offer["order_id"]] = time.time()
+                        if offer["batched_with_order_id"] is not None:
+                            self.batched += 1
+                        self.highest_surge = max(self.highest_surge, offer["surge"])
                         self.server_offer[offer["order_id"]] = datetime.fromisoformat(offer["offered_at"])
                     if random.random() < IGNORE_OFFER_CHANCE:
                         ignored_ids.add(offer["offer_id"])
@@ -328,6 +333,7 @@ class Simulation:
         print("Orders delivered:        %d / %d" % (len(self.delivered), self.args.orders))
         print("Offers ignored by rider: %d (these had to time out)" % self.ignored)
         print("Late accepts rejected:   %d" % self.rejected)
+        print("Batched offers:          %d, highest surge level %.1f" % (self.batched, self.highest_surge))
         print("Network drops retried:   %d" % self.network_drops)
         self.print_waits("READY -> offer created:", dispatch_waits)
         self.print_waits("READY -> offer seen:", seen_waits)

@@ -3,8 +3,11 @@
 Backend for a food delivery platform. Customers place orders, restaurants accept and prepare them, the nearest free rider is offered each ready order, and customers track the rider live.
 
 **Stack:** Python 3.13, FastAPI, Postgres 16, Redis 7, Docker.
-API docs (OpenAPI): `/docs`
-Watch one order live: `/demo` plays real deliveries through this API on a map of Gwalior, by itself or step by step (needs `EVAL_HOOKS_ENABLED=true`). Map: Leaflet and OpenStreetMap.
+
+- Live: https://tomato-live-production-ce578796.up.railway.app
+- Design and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md)
+- API docs (OpenAPI): `/docs`
+- Demo: `/demo` plays real deliveries through this API on a map of Gwalior, by itself or step by step (needs `EVAL_HOOKS_ENABLED=true`). Map: Leaflet and OpenStreetMap.
 
 ## Run locally
 
@@ -37,10 +40,17 @@ See [.env.example](.env.example). Important ones:
 
 ## Test logins
 
-- **Admin:** the `ADMIN_EMAIL` / `ADMIN_PASSWORD` set on the deployment.
-- **Any other role:** `POST /api/auth/register` with role `customer`, `restaurant` (needs `lat`, `lng`) or `rider`, or call `POST /api/eval/actors` to get ready-made tokens.
+Created at startup when `EVAL_HOOKS_ENABLED=true`. The password is `tomato-demo` for all three:
 
-## API (so far)
+| Role | Email |
+|---|---|
+| customer | `customer@demo.tomato` |
+| restaurant | `restaurant@demo.tomato` |
+| rider | `rider@demo.tomato` |
+
+Log in with `POST /api/auth/login` and send the `access_token` as `Authorization: Bearer <token>`. `POST /api/eval/actors` creates as many extra users as you need, with ready-made tokens. The admin is set by `ADMIN_EMAIL` and `ADMIN_PASSWORD` on the deployment.
+
+## API
 
 All errors use one format:
 
@@ -60,6 +70,7 @@ All errors use one format:
 | POST | `/api/payments/webhook` | payment provider | signed with `X-Signature` |
 | GET | `/api/orders/:id/track` | owner, restaurant, rider, admin | live SSE stream, see below |
 | POST | `/api/support/ask` | logged in | body `{"question": "where is my order?", "order_id": "optional"}` |
+| GET | `/api/ops/surge?lat=&lng=` | admin | waiting orders per free rider around a point |
 | GET | `/api/ops/delays` | admin | delayed orders with a reason, and a count per reason |
 | POST | `/api/riders/:id/location` | that rider, admin | body `{"lat": .., "lng": ..}`, sent every ~5 s |
 | GET | `/api/riders/:id/location` | that rider, admin | last position and `online` flag |
@@ -80,7 +91,7 @@ Create order body:
 }
 ```
 
-`items` can be replaced by `"total": 240`. If `delivery` is missing, the customer's saved home location is used.
+`items` can be replaced by `"total": 240`. Common other names also work, such as `qty`, `unit_price`, `dropoff` or `latitude`. There is no menu, so an item without a price counts as ₹100. If `delivery` is missing, the customer's saved home location is used.
 
 ### Rider locations
 
@@ -104,6 +115,12 @@ Marking an order READY only puts its id on a Redis queue. A background worker do
 Accepting is one transaction with three conditional updates: the offer must be open and in time, the rider must have a free slot, and the order must have no rider. If any of them changes 0 rows, everything rolls back. Unique indexes also allow only one open and one accepted offer per order.
 
 A worker claims a job by pushing its due time 15 s ahead, so a crash only delays the job. Every 10 s a safety net re-queues any READY order missing from the queue.
+
+### Bonus features
+
+- **Rate limiting:** token buckets in Redis. Each user may send 50 requests/s with bursts of 300, and 30 AI questions/min. Logins are limited to 10/min per email. Over the limit: `429 RATE_LIMITED` with a `Retry-After` header.
+- **Batching:** a rider who accepted an order but has not collected it is preferred for a second one from the same place, if it adds at most 1.5 km. The offer then has `batched_with_order_id`.
+- **Surge:** each offer shows `surge`, the waiting orders per free rider. From 1.5, dispatch searches 50% farther, allows longer batching detours and retries long-waiting orders more often.
 
 ### Live tracking
 
@@ -171,7 +188,9 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 | M7 AI support, delay reasons for ops | Done |
 | G1 Dispatch race tests | Done (`tests/test_dispatch.py`) |
 | G2 Simulator script | Done (`scripts/simulate.py`) |
-| Bonus: rate limiting, batching, surge | Planned |
+| Bonus: rate limiting | Done (`app/rate_limit.py`) |
+| Bonus: batching 2 orders on one route | Done (`app/batching.py`) |
+| Bonus: surge-aware assignment | Done (`app/surge.py`) |
 
 ## AI usage log
 
@@ -181,3 +200,4 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 | 22 Dec | Claude | Rider location store in Redis, offline detection, tests | |
 | 23 Dec | Claude | Dispatch queue and worker, offers, race tests, simulator | |
 | 24 Dec | Claude | Live tracking, ETA, AI support, delay reasons, tests | |
+| 25 Dec | Claude | Demo page, rate limiting, batching, surge, ARCHITECTURE.md | |

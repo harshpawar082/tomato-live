@@ -10,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
 from app.errors import ApiError
+from app.rate_limit import check_rate_limit
 
 ROLES = ("customer", "restaurant", "rider", "admin")
 
@@ -67,7 +68,9 @@ def decode_token(token):
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
     if credentials is None:
         raise ApiError(401, "UNAUTHORIZED", "Missing Authorization: Bearer <token> header")
-    return decode_token(credentials.credentials)
+    user = decode_token(credentials.credentials)
+    await check_rate_limit("user", user.id)
+    return user
 
 
 def require_roles(*allowed_roles):

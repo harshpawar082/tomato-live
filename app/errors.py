@@ -16,12 +16,13 @@ logger = logging.getLogger("tomato")
 class ApiError(Exception):
     """Raise this anywhere in the code to return a clean error response."""
 
-    def __init__(self, status_code, code, message, details=None):
+    def __init__(self, status_code, code, message, details=None, headers=None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details
+        self.headers = headers
 
 
 def error_response(status_code, code, message, details=None, headers=None):
@@ -44,7 +45,7 @@ STATUS_CODE_NAMES = {
 def install_error_handlers(app):
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError):
-        return error_response(exc.status_code, exc.code, exc.message, exc.details)
+        return error_response(exc.status_code, exc.code, exc.message, exc.details, exc.headers)
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(request: Request, exc: StarletteHTTPException):

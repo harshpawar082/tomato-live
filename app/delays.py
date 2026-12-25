@@ -6,7 +6,7 @@ delay reason. Both the AI support answers and the ops page use this same result.
 
 from app import locations
 from app.db import get_pool
-from app.eta import HANDOVER_SECONDS, PREP_SECONDS, estimate_seconds, ride_seconds, utc_now
+from app.eta import OTHER_STOP_JOIN, HANDOVER_SECONDS, PREP_SECONDS, estimate_seconds, ride_seconds, utc_now
 from app.orders_common import iso_or_none
 
 ACCEPT_LIMIT = 3 * 60
@@ -30,11 +30,11 @@ EXPLANATIONS = {
 }
 
 FACTS_SQL = """
-    SELECT o.*, r.name AS restaurant_name, r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+    SELECT o.*, other.other_lat, other.other_lng, r.name AS restaurant_name, r.lat AS restaurant_lat, r.lng AS restaurant_lng,
            (SELECT count(*) FROM offers f
              WHERE f.order_id = o.id AND f.status IN ('EXPIRED', 'DECLINED')) AS missed_offers
     FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
-"""
+""" + OTHER_STOP_JOIN
 
 
 def overrun_seconds(start, end, limit, now):

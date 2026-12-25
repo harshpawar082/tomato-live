@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app import dispatch_queue, events
 from app.db import get_pool
@@ -20,16 +20,53 @@ logger = logging.getLogger("tomato")
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
 
+# The brief does not fix the body of POST /api/orders, so common other names are accepted too.
+# The first name of each list is the documented one.
+OTHER_NAMES = {
+    "restaurant_id": ("restaurantId", "restaurant"),
+    "delivery": ("delivery_location", "dropoff", "drop", "drop_location", "delivery_address", "address", "location"),
+    "total": ("total_amount", "amount"),
+    "name": ("item", "title", "item_name"),
+    "quantity": ("qty", "count"),
+    "price": ("unit_price", "amount"),
+    "lat": ("latitude",),
+    "lng": ("lon", "long", "longitude"),
+}
+# There is no menu in this system. An item sent without a price gets this one.
+DEFAULT_ITEM_PRICE = 100.0
+
+
+def use_documented_names(data, fields):
+    """Return a copy where e.g. "qty" is renamed to "quantity". Never overwrites a documented name."""
+    if not isinstance(data, dict):
+        return data
+    result = dict(data)
+    for field in fields:
+        for other in OTHER_NAMES[field]:
+            if field not in result and other in result:
+                result[field] = result.pop(other)
+    return result
+
+
 class OrderItem(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    # Accept both "quantity" and "qty".
-    quantity: int = Field(default=1, ge=1, le=50, validation_alias=AliasChoices("quantity", "qty"))
-    price: float = Field(gt=0, le=100000)
+    name: str = Field(default="Item", min_length=1, max_length=100)
+    quantity: int = Field(default=1, ge=1, le=50)
+    price: float = Field(default=DEFAULT_ITEM_PRICE, gt=0, le=100000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def rename(cls, data):
+        return use_documented_names(data, ("name", "quantity", "price"))
 
 
 class Location(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
+
+    @model_validator(mode="before")
+    @classmethod
+    def rename(cls, data):
+        return use_documented_names(data, ("lat", "lng"))
 
 
 class CreateOrderRequest(BaseModel):
@@ -39,6 +76,17 @@ class CreateOrderRequest(BaseModel):
     total: float | None = Field(default=None, gt=0, le=1000000)
     # Where to deliver. If missing, the customer's saved home location is used.
     delivery: Location | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def rename(cls, data):
+        data = use_documented_names(data, ("restaurant_id", "delivery", "total"))
+        if isinstance(data, dict) and "delivery" not in data:
+            if "delivery_lat" in data and "delivery_lng" in data:
+                data["delivery"] = {"lat": data["delivery_lat"], "lng": data["delivery_lng"]}
+            elif "lat" in data and "lng" in data:
+                data["delivery"] = {"lat": data["lat"], "lng": data["lng"]}
+        return data
 
 
 class StatusChangeRequest(BaseModel):
