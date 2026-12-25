@@ -31,3 +31,9 @@ async def test_mock_payment_is_off_without_the_flag(client, monkeypatch):
     monkeypatch.setattr(settings, "eval_hooks_enabled", False)
     response = await client.post("/api/eval/pay", json={"order_id": order["id"]}, headers=auth(owner["token"]))
     assert response.status_code == 404
+
+
+async def test_bare_address_opens_the_demo(client):
+    response = await client.get("/")
+    assert response.status_code == 307
+    assert response.headers["location"] == "/demo"

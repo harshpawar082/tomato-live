@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db, dispatch, events, locations, redis_client
@@ -127,6 +127,12 @@ app.include_router(eval_hooks.router)
 STATIC_FOLDER = Path(__file__).parent / "static"
 # Serves the demo page's scripts and styles.
 app.mount("/static", StaticFiles(directory=STATIC_FOLDER), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def home():
+    """The bare address opens the demo, which links to the API docs."""
+    return RedirectResponse("/demo")
 
 
 @app.get("/demo", include_in_schema=False)
