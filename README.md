@@ -196,8 +196,8 @@ Anything else returns `409 ILLEGAL_TRANSITION`. The order row is locked (`SELECT
 
 | Date | Tool | What it helped with | What I checked or changed myself |
 |---|---|---|---|
-| 21 Dec | Claude | Project setup, auth, orders, state machine, webhook and tests | |
-| 22 Dec | Claude | Rider location store in Redis, offline detection, tests | |
-| 23 Dec | Claude | Dispatch queue and worker, offers, race tests, simulator | |
-| 24 Dec | Claude | Live tracking, ETA, AI support, delay reasons, tests | |
-| 25 Dec | Claude | Demo page, rate limiting, batching, surge, ARCHITECTURE.md | |
+| 21 Dec | Claude | Project setup, auth, orders, state machine, webhook and tests | Chose Python and FastAPI. Ran the project with Docker on my Mac. |
+| 22 Dec | Claude | Rider location store in Redis, offline detection, tests | Rebuilt and ran it with Docker on my Mac. |
+| 23 Dec | Claude | Dispatch queue and worker, offers, race tests, simulator | Ran the simulator against the live server on 24 and 25 Dec (300 orders, 100 riders). |
+| 24 Dec | Claude | Live tracking, ETA, AI support, delay reasons, tests | Compared Gemini models with `scripts/check_ai.py`. Deployed on Railway. Found that the 300-order live run crashed, and ran it again after the fix. |
+| 25 Dec | Claude | Demo page, rate limiting, batching, surge, ARCHITECTURE.md | Asked for the demo to play on a real map by itself. Found that the bare live link showed NOT_FOUND. Checked the live link in incognito. |
